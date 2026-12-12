@@ -38,16 +38,23 @@ jobs:
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
+              tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
             elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-              printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+              printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
             else
               echo "::error::Missing debug.keystore.base64 (and DEBUG_KEYSTORE_BASE64 secret). Refusing to generate a random debug keystore because that changes SHA-1/SHA-256 and breaks Firebase Google Sign-In."
               exit 1
             fi
           fi
+          if [ ! -s debug.keystore ]; then
+            echo "::error::Decoded debug.keystore is missing or empty."
+            exit 1
+          fi
           echo "=== Keystore Certificate Fingerprints ==="
-          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:"
+          KS_PASS="$(grep -A 5 'create("debugConfig")' app/build.gradle.kts | awk -F'"' '/storePassword/ {print $2; exit}')"
+          export KS_PASS
+          keytool -list -v -keystore debug.keystore -storepass:env KS_PASS -alias androiddebugkey | grep -E "SHA1:|SHA256:"
+          unset KS_PASS
 
       - name: Verify google-services.json
         env:
