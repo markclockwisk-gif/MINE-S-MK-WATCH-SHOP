@@ -7,6 +7,10 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -25,6 +29,8 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
 
       - name: Prepare debug keystore
         run: |
@@ -60,8 +66,42 @@ jobs:
       - name: Ensure gradlew is executable
         run: chmod +x gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew :app:processDebugGoogleServices :app:assembleDebug --no-daemon
+      - name: Build Debug APK with transient HTTP 429/network retries
+        shell: bash
+        run: |
+          set -o pipefail
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+
+          MAX_ATTEMPTS=4
+          BACKOFF_SECONDS=(20 45 90)
+          TRANSIENT_PATTERN='(status code 429|Too Many Requests|HTTP 429|status code 502|status code 503|status code 504|Could not download|Could not GET|Could not HEAD|Connection reset|Read timed out|Connect timed out|Temporary failure in name resolution|UnknownHostException|SocketTimeoutException|SSLHandshakeException)'
+
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            echo "=== Gradle Build Attempt ${attempt}/${MAX_ATTEMPTS} ==="
+            : > "$LOG_FILE"
+            set +e
+            ./gradlew :app:processDebugGoogleServices :app:assembleDebug \
+              --no-daemon \
+              --max-workers=2 \
+              2>&1 | tee "$LOG_FILE"
+            EXIT_CODE=$?
+            set -e
+
+            if [ "$EXIT_CODE" -eq 0 ]; then
+              echo "Gradle build succeeded on attempt ${attempt}."
+              exit 0
+            fi
+
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ] && grep -Eiq "$TRANSIENT_PATTERN" "$LOG_FILE"; then
+              DELAY="${BACKOFF_SECONDS[$((attempt - 1))]}"
+              echo "::warning::Gradle build hit a transient Maven/network error (attempt ${attempt}/${MAX_ATTEMPTS}). Retrying in ${DELAY}s..."
+              sleep "$DELAY"
+            else
+              echo "::error::Gradle build failed on attempt ${attempt} (exit code ${EXIT_CODE})."
+              exit "$EXIT_CODE"
+            fi
+          done
 
       - name: Verify Firebase Resources Generated
         run: |
