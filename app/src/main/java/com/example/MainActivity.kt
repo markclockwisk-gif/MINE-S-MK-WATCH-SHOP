@@ -1,0 +1,481 @@
+package com.example
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.ShoppingCart
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.AuthManager
+import com.example.data.StoreRepository
+import com.example.data.UiState
+import com.example.data.authStateFlow
+import com.example.ui.components.FullScreenLoading
+import com.example.ui.screens.AdminAuthScreen
+import com.example.ui.screens.AdminDashboardScreen
+import com.example.ui.screens.CartScreen
+import com.example.ui.screens.CheckoutScreen
+import com.example.ui.screens.CustomerAuthScreen
+import com.example.ui.screens.CustomerHomeScreen
+import com.example.ui.screens.CustomerProfileScreen
+import com.example.ui.screens.MyOrdersScreen
+import com.example.ui.screens.NotificationsSheet
+import com.example.ui.screens.ProductDetailScreen
+import com.example.ui.theme.Emerald100
+import com.example.ui.theme.Emerald600
+import com.example.ui.theme.Emerald700
+import com.example.ui.theme.MKShopTheme
+import com.example.ui.theme.Slate900
+import com.example.ui.theme.WhitePure
+import com.example.util.OrderNotificationHelper
+import com.example.viewmodel.AdminViewModel
+import com.example.viewmodel.ShopEvent
+import com.example.viewmodel.ShopViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        OrderNotificationHelper.ensureChannel(this)
+        setContent {
+            MKShopTheme {
+                MKShopApp()
+            }
+        }
+    }
+}
+
+private enum class CustomerTab(val label: String, val icon: ImageVector) {
+    HOME("Shop", Icons.Filled.Home),
+    CART("Cart", Icons.Filled.ShoppingCart),
+    ORDERS("Orders", Icons.Filled.ReceiptLong),
+    PROFILE("Profile", Icons.Filled.Person)
+}
+
+@Composable
+fun MKShopApp() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    val authUser by Firebase.auth.authStateFlow()
+        .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+
+    var wantsAdminPortal by rememberSaveable { mutableStateOf(false) }
+
+    val user = authUser
+    if (user == null) {
+        if (wantsAdminPortal) {
+            BackHandler { wantsAdminPortal = false }
+            AdminAuthScreen(
+                currentSignedInEmail = null,
+                isCheckingAdmin = false,
+                accessDeniedMessage = null,
+                onBackToCustomer = { wantsAdminPortal = false },
+                onAdminSignInSuccess = { wantsAdminPortal = true },
+                onSignOutCurrentUser = {}
+            )
+        } else {
+            CustomerAuthScreen(
+                onAuthSuccess = {},
+                onOpenAdminLogin = { wantsAdminPortal = true }
+            )
+        }
+        return
+    }
+
+    key(user.uid) {
+        val currentUid = user.uid
+        val shopViewModel: ShopViewModel = viewModel(
+            key = "shop_$currentUid",
+            factory = viewModelFactory {
+                initializer {
+                    val app = checkNotNull(this[APPLICATION_KEY])
+                    val dbId = app.getString(R.string.firestore_database_id)
+                    val db = FirebaseFirestore.getInstance(dbId)
+                    ShopViewModel(StoreRepository(db), currentUid)
+                }
+            }
+        )
+
+        var isCheckingAdmin by remember { mutableStateOf(false) }
+        var verifiedAdminAccess by remember { mutableStateOf<Boolean?>(null) }
+        var adminAccessError by remember { mutableStateOf<String?>(null) }
+        var adminCheckNonce by remember { mutableStateOf(0) }
+
+        LaunchedEffect(wantsAdminPortal, currentUid, adminCheckNonce) {
+            if (wantsAdminPortal) {
+                isCheckingAdmin = true
+                adminAccessError = null
+                val db = FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
+                val allowed = StoreRepository(db).verifyIsAdmin(logDenied = true)
+                verifiedAdminAccess = allowed
+                if (!allowed) {
+                    adminAccessError = "ACCESS DENIED. You are not an authorized administrator."
+                }
+                isCheckingAdmin = false
+            } else {
+                verifiedAdminAccess = null
+                adminAccessError = null
+            }
+        }
+
+        val performSignOut: () -> Unit = {
+            wantsAdminPortal = false
+            verifiedAdminAccess = null
+            AuthManager.signOut(credentialManager, scope)
+        }
+
+        if (wantsAdminPortal) {
+            BackHandler { wantsAdminPortal = false }
+            when {
+                isCheckingAdmin || verifiedAdminAccess == null -> {
+                    FullScreenLoading("Verifying administrator privileges...")
+                }
+                verifiedAdminAccess == true -> {
+                    val adminViewModel: AdminViewModel = viewModel(
+                        key = "admin_$currentUid",
+                        factory = viewModelFactory {
+                            initializer {
+                                val app = checkNotNull(this[APPLICATION_KEY])
+                                val dbId = app.getString(R.string.firestore_database_id)
+                                val db = FirebaseFirestore.getInstance(dbId)
+                                AdminViewModel(StoreRepository(db), currentUid)
+                            }
+                        }
+                    )
+                    AdminDashboardScreen(
+                        adminViewModel = adminViewModel,
+                        onSwitchToCustomerStore = { wantsAdminPortal = false },
+                        onSignOut = performSignOut
+                    )
+                }
+                else -> {
+                    AdminAuthScreen(
+                        currentSignedInEmail = user.email ?: user.uid,
+                        isCheckingAdmin = isCheckingAdmin,
+                        accessDeniedMessage = adminAccessError,
+                        onBackToCustomer = { wantsAdminPortal = false },
+                        onAdminSignInSuccess = {
+                            verifiedAdminAccess = null
+                            wantsAdminPortal = true
+                            adminCheckNonce++
+                        },
+                        onSignOutCurrentUser = performSignOut
+                    )
+                }
+            }
+        } else {
+            CustomerStorefrontHost(
+                shopViewModel = shopViewModel,
+                userEmail = user.email ?: user.uid,
+                onOpenAdminPortal = {
+                    verifiedAdminAccess = null
+                    wantsAdminPortal = true
+                },
+                onSignOut = performSignOut
+            )
+        }
+    }
+}
+
+@Composable
+private fun CustomerStorefrontHost(
+    shopViewModel: ShopViewModel,
+    userEmail: String,
+    onOpenAdminPortal: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    val context = LocalContext.current
+    val productsState by shopViewModel.productsState.collectAsStateWithLifecycle()
+    val filteredProducts by shopViewModel.filteredProducts.collectAsStateWithLifecycle()
+    val searchQuery by shopViewModel.searchQuery.collectAsStateWithLifecycle()
+    val selectedCategory by shopViewModel.selectedCategory.collectAsStateWithLifecycle()
+    val cartState by shopViewModel.cartState.collectAsStateWithLifecycle()
+    val ordersState by shopViewModel.ordersState.collectAsStateWithLifecycle()
+    val orderHistory by shopViewModel.orderHistory.collectAsStateWithLifecycle()
+    val notifications by shopViewModel.notifications.collectAsStateWithLifecycle()
+    val userProfile by shopViewModel.userProfile.collectAsStateWithLifecycle()
+    val appSettings by shopViewModel.appSettings.collectAsStateWithLifecycle()
+    val isAdmin by shopViewModel.isAdmin.collectAsStateWithLifecycle()
+    val isPlacingOrder by shopViewModel.isPlacingOrder.collectAsStateWithLifecycle()
+
+    var currentTab by rememberSaveable { mutableStateOf(CustomerTab.HOME) }
+    var selectedProductId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showCheckoutScreen by rememberSaveable { mutableStateOf(false) }
+    var showNotificationsSheet by remember { mutableStateOf(false) }
+    var placedOrderNumber by remember { mutableStateOf<String?>(null) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(Unit) {
+        shopViewModel.events.collect { event ->
+            when (event) {
+                is ShopEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is ShopEvent.OrderPlacedSuccess -> {
+                    showCheckoutScreen = false
+                    selectedProductId = null
+                    placedOrderNumber = event.orderNumber
+                }
+                is ShopEvent.NewOrderNotification -> {
+                    OrderNotificationHelper.showOrderNotification(
+                        context = context,
+                        idSeed = event.idSeed,
+                        title = event.title,
+                        message = event.message
+                    )
+                }
+            }
+        }
+    }
+
+    val liveProducts = (productsState as? UiState.Success)?.data ?: emptyList()
+    val cartItems = (cartState as? UiState.Success)?.data ?: emptyList()
+    val cartBadgeCount = cartItems.sumOf { it.quantity }.toInt()
+    val unreadNotifs = notifications.count { !it.read }
+
+    if (showCheckoutScreen) {
+        BackHandler(enabled = !isPlacingOrder) { showCheckoutScreen = false }
+        CheckoutScreen(
+            items = shopViewModel.getCheckoutItems(),
+            userProfile = userProfile,
+            appSettings = appSettings,
+            isPlacingOrder = isPlacingOrder,
+            onBack = { showCheckoutScreen = false },
+            onPlaceOrder = { address, method, ref, proof, saveAddr ->
+                shopViewModel.placeOrder(address, method, ref, proof, saveAddr)
+            }
+        )
+    } else if (selectedProductId != null) {
+        val product = liveProducts.firstOrNull { it.id == selectedProductId }
+        BackHandler { selectedProductId = null }
+        if (product != null) {
+            ProductDetailScreen(
+                product = product,
+                onBack = { selectedProductId = null },
+                onAddToCart = { qty -> shopViewModel.addToCart(product, qty) },
+                onBuyNow = { qty ->
+                    if (shopViewModel.startBuyNowCheckout(product, qty)) {
+                        showCheckoutScreen = true
+                    }
+                }
+            )
+        } else {
+            LaunchedEffect(Unit) { selectedProductId = null }
+        }
+    } else {
+        if (currentTab != CustomerTab.HOME) {
+            BackHandler { currentTab = CustomerTab.HOME }
+        }
+
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useRail = maxWidth >= 700.dp
+
+            Scaffold(
+                containerColor = WhitePure,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                bottomBar = {
+                    if (!useRail) {
+                        NavigationBar(
+                            containerColor = WhitePure,
+                            tonalElevation = 4.dp,
+                            modifier = Modifier.navigationBarsPadding()
+                        ) {
+                            CustomerTab.entries.forEach { tab ->
+                                val badge = when (tab) {
+                                    CustomerTab.CART -> cartBadgeCount
+                                    else -> 0
+                                }
+                                NavigationBarItem(
+                                    selected = currentTab == tab,
+                                    onClick = { currentTab = tab },
+                                    icon = {
+                                        BadgedBox(
+                                            badge = {
+                                                if (badge > 0) {
+                                                    Badge(containerColor = Emerald600) {
+                                                        Text(badge.coerceAtMost(99).toString())
+                                                    }
+                                                }
+                                            }
+                                        ) {
+                                            Icon(tab.icon, contentDescription = tab.label)
+                                        }
+                                    },
+                                    label = { Text(tab.label) },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = Emerald700,
+                                        selectedTextColor = Emerald700,
+                                        indicatorColor = Emerald100
+                                    ),
+                                    modifier = Modifier.testTag("customer_tab_${tab.name.lowercase()}")
+                                )
+                            }
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .padding(innerPadding)
+                ) {
+                    if (useRail) {
+                        NavigationRail(
+                            containerColor = WhitePure,
+                            modifier = Modifier.fillMaxHeight()
+                        ) {
+                            Spacer(Modifier.height(12.dp))
+                            CustomerTab.entries.forEach { tab ->
+                                NavigationRailItem(
+                                    selected = currentTab == tab,
+                                    onClick = { currentTab = tab },
+                                    icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                    label = { Text(tab.label) }
+                                )
+                            }
+                        }
+                    }
+
+                    Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                        when (currentTab) {
+                            CustomerTab.HOME -> CustomerHomeScreen(
+                                productsState = productsState,
+                                filteredProducts = filteredProducts,
+                                searchQuery = searchQuery,
+                                selectedCategory = selectedCategory,
+                                cartItemCount = cartBadgeCount,
+                                unreadNotificationCount = unreadNotifs,
+                                appSettings = appSettings,
+                                onSearchChange = shopViewModel::updateSearchQuery,
+                                onSelectCategory = shopViewModel::selectCategory,
+                                onOpenCart = { currentTab = CustomerTab.CART },
+                                onOpenNotifications = { showNotificationsSheet = true },
+                                onProductClick = { selectedProductId = it.id },
+                                onQuickAdd = { shopViewModel.addToCart(it, 1L) }
+                            )
+                            CustomerTab.CART -> CartScreen(
+                                cartState = cartState,
+                                liveProducts = liveProducts,
+                                appSettings = appSettings,
+                                onUpdateQuantity = shopViewModel::updateCartQuantity,
+                                onRemoveItem = shopViewModel::removeFromCart,
+                                onProceedToCheckout = {
+                                    if (shopViewModel.startCartCheckout()) {
+                                        showCheckoutScreen = true
+                                    }
+                                },
+                                onContinueShopping = { currentTab = CustomerTab.HOME }
+                            )
+                            CustomerTab.ORDERS -> MyOrdersScreen(
+                                ordersState = ordersState,
+                                orderHistory = orderHistory,
+                                onStartShopping = { currentTab = CustomerTab.HOME }
+                            )
+                            CustomerTab.PROFILE -> CustomerProfileScreen(
+                                userProfile = userProfile,
+                                userEmail = userEmail,
+                                isAdmin = isAdmin,
+                                onOpenAdminPortal = onOpenAdminPortal,
+                                onSignOut = onSignOut
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showNotificationsSheet) {
+        NotificationsSheet(
+            notifications = notifications,
+            onMarkRead = shopViewModel::markNotificationRead,
+            onDismiss = { showNotificationsSheet = false }
+        )
+    }
+
+    if (placedOrderNumber != null) {
+        AlertDialog(
+            onDismissRequest = { placedOrderNumber = null },
+            containerColor = WhitePure,
+            title = { Text("Order Placed Successfully!", color = Slate900) },
+            text = {
+                Text(
+                    text = "Your order ${placedOrderNumber} has been submitted and inventory has been reserved. Track live updates in My Orders.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    placedOrderNumber = null
+                    currentTab = CustomerTab.ORDERS
+                }) {
+                    Text("View My Orders", color = Emerald700)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    placedOrderNumber = null
+                    currentTab = CustomerTab.HOME
+                }) {
+                    Text("Continue Shopping")
+                }
+            }
+        )
+    }
+}

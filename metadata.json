@@ -1,0 +1,6 @@
+{
+  "name": "MINE'S MK WATCH SHOP",
+  "description": "Complete native Android online shopping application with customer storefront, Philippine delivery checkout, GCash/COD payments, and admin management dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

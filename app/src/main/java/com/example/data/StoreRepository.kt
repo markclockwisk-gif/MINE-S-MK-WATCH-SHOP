@@ -1,0 +1,1434 @@
+package com.example.data
+
+import android.content.Context
+import com.example.R
+import com.example.model.AdminUser
+import com.example.model.AppSettings
+import com.example.model.CartItem
+import com.example.model.CategoryItem
+import com.example.model.CustomerNotification
+import com.example.model.DeliveryAddress
+import com.example.model.Order
+import com.example.model.OrderLineItem
+import com.example.model.OrderStatus
+import com.example.model.OrderStatusHistory
+import com.example.model.PaymentMethod
+import com.example.model.PaymentRecord
+import com.example.model.PaymentStatus
+import com.example.model.Product
+import com.example.model.StoreCategory
+import com.example.model.UserProfile
+import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.tasks.await
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+class StoreRepository(
+    private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth
+) {
+    constructor(context: Context) : this(
+        FirebaseFirestore.getInstance(
+            context.applicationContext.getString(R.string.firestore_database_id)
+        )
+    )
+
+    companion object {
+        private const val STORE_CONFIG_ID = "store_config"
+    }
+
+    private fun requireUserId(): String {
+        val uid = auth.currentUser?.uid
+        if (uid.isNullOrBlank()) {
+            throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+        }
+        return uid
+    }
+
+    // --- USER PROFILE & ADDRESS ---
+
+    suspend fun ensureUserProfile(): Result<Unit> {
+        val user = auth.currentUser ?: return Result.failure(IllegalStateException("Not signed in"))
+        val docPath = "users/${user.uid}"
+        return try {
+            val docRef = db.collection("users").document(user.uid)
+            val snap = docRef.get().await()
+            val fullName = user.displayName?.takeIf { it.isNotBlank() }
+                ?: user.email?.substringBefore("@")
+                ?: "Valued Shopper"
+            val email = user.email?.takeIf { it.isNotBlank() } ?: "${user.uid}@mkshop.local"
+            val photoUrl = user.photoUrl?.toString()?.take(1000)
+
+            if (!snap.exists()) {
+                val payload = mutableMapOf<String, Any>(
+                    "userId" to user.uid,
+                    "fullName" to fullName.take(100),
+                    "email" to email.take(150),
+                    "role" to "customer",
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (!photoUrl.isNullOrBlank()) {
+                    payload["photoUrl"] = photoUrl
+                }
+                docRef.set(payload).await()
+            } else {
+                val updates = mutableMapOf<String, Any>(
+                    "fullName" to (snap.getString("fullName")?.takeIf { it.isNotBlank() } ?: fullName).take(100),
+                    "email" to email.take(150),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (!photoUrl.isNullOrBlank()) {
+                    updates["photoUrl"] = photoUrl
+                }
+                docRef.update(updates).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
+        if (userId.isBlank()) {
+            emit(null)
+            return@flow
+        }
+        val path = "users/$userId"
+        emitAll(
+            db.collection("users").document(userId)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        handleFirestoreError(exceptionToLog, OperationType.GET, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun saveDeliveryAddress(userId: String, address: DeliveryAddress): Result<Unit> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Cannot update another user's address" }
+            db.collection("users").document(uid).update(
+                mapOf(
+                    "fullName" to address.fullName.trim().take(100),
+                    "savedAddress" to address.toFirestoreMap(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- ADMIN ROLE VERIFICATION ---
+
+    suspend fun verifyIsAdmin(logDenied: Boolean = true): Boolean {
+        val user = auth.currentUser ?: return false
+        val path = "admins"
+        return try {
+            // Refresh Firebase Auth ID token from server to capture latest custom claims & verified email
+            val tokenResult = user.getIdToken(true).await()
+            val claims = tokenResult.claims
+            val hasAdminClaim = (claims["admin"] as? Boolean == true) ||
+                (claims["role"] as? String == "admin")
+
+            // Enforce trusted server-side check through Firestore Security Rules (Source.SERVER)
+            db.collection("admins")
+                .limit(1)
+                .get(Source.SERVER)
+                .await()
+
+            val ownAdminDoc = db.collection("admins")
+                .document(user.uid)
+                .get(Source.SERVER)
+                .await()
+
+            if (ownAdminDoc.exists() && ownAdminDoc.getBoolean("active") == false && !hasAdminClaim) {
+                return false
+            }
+
+            if (!ownAdminDoc.exists()) {
+                val email = user.email?.trim().orEmpty()
+                if (email.contains("@")) {
+                    try {
+                        val displayName = user.displayName?.takeIf { it.isNotBlank() }
+                            ?: email.substringBefore("@")
+                        db.collection("admins").document(user.uid).set(
+                            mapOf(
+                                "adminId" to user.uid,
+                                "email" to email.take(150),
+                                "displayName" to displayName.take(100),
+                                "active" to true,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Non-fatal audit record sync; server rules already verified admin access
+                    }
+                }
+            }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (logDenied) {
+                handleFirestoreError(e, OperationType.LIST, path)
+            }
+            false
+        }
+    }
+
+    // --- APP SETTINGS & CATEGORIES ---
+
+    fun observeAppSettings(): Flow<AppSettings> = flow {
+        val path = "app_settings/$STORE_CONFIG_ID"
+        emitAll(
+            db.collection("app_settings").document(STORE_CONFIG_ID)
+                .snapshots()
+                .map { snap ->
+                    if (snap.exists()) {
+                        snap.toObject(AppSettings::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            ?: AppSettings()
+                    } else {
+                        AppSettings()
+                    }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.GET, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun saveAppSettings(settings: AppSettings): Result<Unit> {
+        val path = "app_settings/$STORE_CONFIG_ID"
+        return try {
+            val uid = requireUserId()
+            val payload = mutableMapOf<String, Any>(
+                "gcashNumber" to settings.gcashNumber.trim(),
+                "gcashAccountName" to settings.gcashAccountName.trim(),
+                "gcashInstructions" to settings.gcashInstructions.trim(),
+                "shippingFee" to settings.shippingFee.coerceAtLeast(0.0),
+                "freeShippingMinimum" to settings.freeShippingMinimum.coerceAtLeast(0.0),
+                "updatedByUid" to uid,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            val notice = settings.storeNotice?.trim()
+            if (!notice.isNullOrEmpty()) {
+                payload["storeNotice"] = notice.take(300)
+            }
+            db.collection("app_settings").document(STORE_CONFIG_ID)
+                .set(payload, SetOptions.merge())
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeCategories(): Flow<List<CategoryItem>> = flow {
+        val path = "categories"
+        emitAll(
+            db.collection("categories")
+                .snapshots()
+                .map { snap ->
+                    val list = snap.toObjects(CategoryItem::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .filter { it.active }
+                        .sortedBy { it.sortOrder }
+                    if (list.isNotEmpty()) {
+                        list
+                    } else {
+                        StoreCategory.entries.mapIndexed { idx, cat ->
+                            CategoryItem(
+                                id = cat.slug,
+                                name = cat.displayName,
+                                slug = cat.slug,
+                                sortOrder = idx.toLong(),
+                                active = true
+                            )
+                        }
+                    }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    // --- PRODUCTS (CUSTOMER + ADMIN) ---
+
+    fun observePublishedProducts(): Flow<List<Product>> = flow {
+        val path = "products"
+        emitAll(
+            db.collection("products")
+                .whereEqualTo("published", true)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(Product::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeAllProductsForAdmin(): Flow<List<Product>> = flow {
+        val path = "products"
+        emitAll(
+            db.collection("products")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(Product::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun saveProduct(product: Product): Result<String> {
+        val isCreate = product.id.isBlank()
+        val docRef = if (isCreate) {
+            db.collection("products").document()
+        } else {
+            db.collection("products").document(product.id)
+        }
+        return try {
+            requireUserId()
+            require(product.name.trim().length >= 2) { "Product name must be at least 2 characters" }
+            require(product.description.trim().isNotEmpty()) { "Product description is required" }
+            require(product.price > 0.0) { "Price must be greater than zero" }
+            require(product.stock >= 0L) { "Stock cannot be negative" }
+
+            val sanitizedImages = product.images
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it.length <= 250_000 }
+                .take(8)
+
+            if (isCreate) {
+                val payload = mapOf(
+                    "name" to product.name.trim().take(150),
+                    "description" to product.description.trim().take(2000),
+                    "price" to product.price,
+                    "stock" to product.stock.coerceAtLeast(0L),
+                    "category" to product.category.trim().take(60),
+                    "images" to sanitizedImages,
+                    "published" to product.published,
+                    "featured" to product.featured,
+                    "newArrival" to product.newArrival,
+                    "bestSeller" to product.bestSeller,
+                    "soldCount" to product.soldCount.coerceAtLeast(0L),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                docRef.set(payload).await()
+            } else {
+                val updates = mapOf(
+                    "name" to product.name.trim().take(150),
+                    "description" to product.description.trim().take(2000),
+                    "price" to product.price,
+                    "stock" to product.stock.coerceAtLeast(0L),
+                    "category" to product.category.trim().take(60),
+                    "images" to sanitizedImages,
+                    "published" to product.published,
+                    "featured" to product.featured,
+                    "newArrival" to product.newArrival,
+                    "bestSeller" to product.bestSeller,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                docRef.update(updates).await()
+            }
+            Result.success(docRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, if (isCreate) OperationType.CREATE else OperationType.UPDATE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun toggleProductPublished(productId: String, published: Boolean): Result<Unit> {
+        val path = "products/$productId"
+        return try {
+            requireUserId()
+            require(productId.isNotBlank())
+            db.collection("products").document(productId).update(
+                mapOf(
+                    "published" to published,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteProduct(productId: String): Result<Unit> {
+        val path = "products/$productId"
+        return try {
+            requireUserId()
+            require(productId.isNotBlank())
+            db.collection("products").document(productId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun seedStarterCatalog(): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            val batch = db.batch()
+            StoreCategory.entries.forEachIndexed { idx, cat ->
+                val catRef = db.collection("categories").document(cat.slug)
+                batch.set(
+                    catRef,
+                    mapOf(
+                        "name" to cat.displayName,
+                        "slug" to cat.slug,
+                        "iconName" to cat.slug,
+                        "sortOrder" to idx.toLong(),
+                        "active" to true,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            val existingSettings = db.collection("app_settings").document(STORE_CONFIG_ID).get().await()
+            if (!existingSettings.exists()) {
+                val defaults = AppSettings()
+                batch.set(
+                    db.collection("app_settings").document(STORE_CONFIG_ID),
+                    mapOf(
+                        "gcashNumber" to defaults.gcashNumber,
+                        "gcashAccountName" to defaults.gcashAccountName,
+                        "gcashInstructions" to defaults.gcashInstructions,
+                        "shippingFee" to defaults.shippingFee,
+                        "freeShippingMinimum" to defaults.freeShippingMinimum,
+                        "storeNotice" to (defaults.storeNotice ?: ""),
+                        "updatedByUid" to uid,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+
+            val starterProducts = listOf(
+                Product(
+                    name = "Emerald Linen Relaxed Shirt",
+                    description = "Breathable tropical-weight cotton-linen blend button-down tailored for Philippine weather. Soft matte finish with reinforced collar.",
+                    price = 899.0,
+                    stock = 32,
+                    category = StoreCategory.CLOTHING.displayName,
+                    images = listOf("https://images.unsplash.com/photo-1596755094514-f87e34085b2c?w=800&q=80"),
+                    published = true,
+                    featured = true,
+                    newArrival = true,
+                    bestSeller = false,
+                    soldCount = 14
+                ),
+                Product(
+                    name = "CloudStride Everyday Sneakers",
+                    description = "Lightweight cushioned walking sneakers with breathable knit upper and high-traction rubber outsole for all-day comfort.",
+                    price = 2190.0,
+                    stock = 18,
+                    category = StoreCategory.SHOES.displayName,
+                    images = listOf("https://images.unsplash.com/photo-1549298916-b41d501d3772?w=800&q=80"),
+                    published = true,
+                    featured = true,
+                    newArrival = false,
+                    bestSeller = true,
+                    soldCount = 46
+                ),
+                Product(
+                    name = "Pulse ANC Wireless Earbuds",
+                    description = "Active noise-cancelling Bluetooth 5.3 earbuds with 36-hour charging case, crystal-clear call mics, and IPX5 sweat resistance.",
+                    price = 1799.0,
+                    stock = 25,
+                    category = StoreCategory.GADGETS.displayName,
+                    images = listOf("https://images.unsplash.com/photo-1590658268037-6bf12165a8df?w=800&q=80"),
+                    published = true,
+                    featured = true,
+                    newArrival = true,
+                    bestSeller = true,
+                    soldCount = 63
+                ),
+                Product(
+                    name = "StudioPro Wireless Over-Ear Headphones",
+                    description = "Rich studio-grade acoustic drivers with memory foam earcups and USB-C fast charging.",
+                    price = 3450.0,
+                    stock = 12,
+                    category = StoreCategory.ELECTRONICS.displayName,
+                    images = listOf("https://images.unsplash.com/photo-1505740420928-5e560c06d30e?w=800&q=80"),
+                    published = true,
+                    featured = false,
+                    newArrival = true,
+                    bestSeller = true,
+                    soldCount = 29
+                ),
+                Product(
+                    name = "Botanical Glow Vitamin C Serum",
+                    description = "Gentle brightening facial serum formulated with stabilized Vitamin C, niacinamide, and green tea extract for daily radiance.",
+                    price = 649.0,
+                    stock = 45,
+                    category = StoreCategory.BEAUTY_PRODUCTS.displayName,
+                    images = listOf("https://images.unsplash.com/photo-1620916566398-39f1143ab7be?w=800&q=80"),
+                    published = true,
+                    featured = true,
+                    newArrival = false,
+                    bestSeller = true,
+                    soldCount = 81
+                ),
+                Product(
+                    name = "Nordic Ceramic Diffuser & Lamp",
+                    description = "Warm ambient ultrasonic aroma diffuser crafted in matte ceramic for serene bedrooms and workspaces.",
+                    price = 1250.0,
+                    stock = 20,
+                    category = StoreCategory.HOME_AND_LIVING.displayName,
+                    images = listOf("https://images.unsplash.com/photo-1513519245088-0e12902e5a38?w=800&q=80"),
+                    published = true,
+                    featured = false,
+                    newArrival = true,
+                    bestSeller = false,
+                    soldCount = 11
+                ),
+                Product(
+                    name = "Classic Tortoise Polarized Sunglasses",
+                    description = "UV400 polarized lenses housed in lightweight acetate frames with protective vegan leather case.",
+                    price = 790.0,
+                    stock = 28,
+                    category = StoreCategory.ACCESSORIES.displayName,
+                    images = listOf("https://images.unsplash.com/photo-1511499767150-a48a237f0083?w=800&q=80"),
+                    published = true,
+                    featured = false,
+                    newArrival = false,
+                    bestSeller = true,
+                    soldCount = 37
+                ),
+                Product(
+                    name = "Insulated Vacuum Flask 750ml",
+                    description = "Double-wall 304 stainless steel tumbler keeping drinks icy cold for 24 hours or piping hot for 12 hours.",
+                    price = 540.0,
+                    stock = 50,
+                    category = StoreCategory.GENERAL_MERCHANDISE.displayName,
+                    images = listOf("https://images.unsplash.com/photo-1602143407151-7111542de6e8?w=800&q=80"),
+                    published = true,
+                    featured = false,
+                    newArrival = true,
+                    bestSeller = false,
+                    soldCount = 22
+                )
+            )
+
+            starterProducts.forEach { p ->
+                val ref = db.collection("products").document()
+                batch.set(
+                    ref,
+                    mapOf(
+                        "name" to p.name,
+                        "description" to p.description,
+                        "price" to p.price,
+                        "stock" to p.stock,
+                        "category" to p.category,
+                        "images" to p.images,
+                        "published" to p.published,
+                        "featured" to p.featured,
+                        "newArrival" to p.newArrival,
+                        "bestSeller" to p.bestSeller,
+                        "soldCount" to p.soldCount,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "products")
+            Result.failure(e)
+        }
+    }
+
+    // --- SHOPPING CART ---
+
+    fun observeCart(userId: String): Flow<List<CartItem>> = flow {
+        if (userId.isBlank()) {
+            emit(emptyList())
+            return@flow
+        }
+        val path = "carts/$userId/items"
+        emitAll(
+            db.collection("carts").document(userId).collection("items")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(CartItem::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun addToCart(product: Product, quantityToAdd: Long): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Please sign in first"))
+        val path = "carts/$uid/items/${product.id}"
+        return try {
+            require(product.id.isNotBlank()) { "Invalid product" }
+            require(product.published) { "This product is currently unavailable" }
+            require(product.stock > 0L) { "This product is out of stock" }
+            require(quantityToAdd >= 1L) { "Quantity must be at least 1" }
+
+            val cartDocRef = db.collection("carts").document(uid)
+                .collection("items").document(product.id)
+            val existing = cartDocRef.get().await()
+            val currentQty = existing.getLong("quantity") ?: 0L
+            val desiredQty = currentQty + quantityToAdd
+            if (desiredQty > product.stock) {
+                return Result.failure(
+                    IllegalStateException("Only ${product.stock} unit(s) available in stock")
+                )
+            }
+
+            if (!existing.exists()) {
+                val payload = mutableMapOf<String, Any>(
+                    "userId" to uid,
+                    "productId" to product.id,
+                    "productName" to product.name.take(150),
+                    "unitPrice" to product.price,
+                    "quantity" to desiredQty.coerceAtMost(999L),
+                    "maxStock" to product.stock,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                val img = product.primaryImage.takeIf { it.isNotBlank() && it.length <= 250_000 }
+                if (img != null) {
+                    payload["productImage"] = img
+                }
+                cartDocRef.set(payload).await()
+            } else {
+                val updates = mutableMapOf<String, Any>(
+                    "productName" to product.name.take(150),
+                    "unitPrice" to product.price,
+                    "quantity" to desiredQty.coerceAtMost(999L),
+                    "maxStock" to product.stock,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                val img = product.primaryImage.takeIf { it.isNotBlank() && it.length <= 250_000 }
+                if (img != null) {
+                    updates["productImage"] = img
+                }
+                cartDocRef.update(updates).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateCartQuantity(productId: String, newQuantity: Long, availableStock: Long): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Please sign in first"))
+        val path = "carts/$uid/items/$productId"
+        return try {
+            val docRef = db.collection("carts").document(uid).collection("items").document(productId)
+            if (newQuantity <= 0L) {
+                docRef.delete().await()
+                return Result.success(Unit)
+            }
+            if (newQuantity > availableStock) {
+                return Result.failure(IllegalStateException("Only $availableStock item(s) available in stock"))
+            }
+            docRef.update(
+                mapOf(
+                    "quantity" to newQuantity.coerceAtMost(999L),
+                    "maxStock" to availableStock,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeFromCart(productId: String): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Please sign in first"))
+        val path = "carts/$uid/items/$productId"
+        return try {
+            db.collection("carts").document(uid).collection("items").document(productId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- SECURE TRANSACTIONAL ORDER PLACEMENT ---
+
+    suspend fun placeOrderTransaction(
+        orderId: String,
+        itemsToBuy: List<CartItem>,
+        address: DeliveryAddress,
+        paymentMethod: PaymentMethod,
+        gcashReferenceNumber: String?,
+        gcashProofImage: String?,
+        shippingFee: Double,
+        saveAddressForFuture: Boolean,
+        clearCartItems: Boolean
+    ): Result<String> {
+        val user = auth.currentUser ?: return Result.failure(IllegalStateException("Please sign in before placing an order"))
+        val uid = user.uid
+        val orderRef = db.collection("orders").document(orderId)
+
+        return try {
+            require(orderId.isNotBlank()) { "Invalid order ID" }
+            require(itemsToBuy.isNotEmpty()) { "Your checkout bag is empty" }
+            if (paymentMethod == PaymentMethod.GCASH) {
+                require(!gcashReferenceNumber.isNullOrBlank()) { "GCash reference number is required" }
+                require(!gcashProofImage.isNullOrBlank()) { "GCash payment proof screenshot is required" }
+            }
+
+            val dateStamp = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+            val suffix = UUID.randomUUID().toString().take(5).uppercase(Locale.US)
+            val orderNumber = "MK-$dateStamp-$suffix"
+            val customerEmail = user.email?.takeIf { it.isNotBlank() } ?: "$uid@mkshop.local"
+
+            db.runTransaction { transaction ->
+                // 1. Check duplicate order ID
+                val existingOrderSnap = transaction.get(orderRef)
+                if (existingOrderSnap.exists()) {
+                    throw IllegalStateException("This order has already been submitted.")
+                }
+
+                // 2. Read ALL product docs BEFORE any writes (Firestore transaction rule)
+                val productSnaps = itemsToBuy.map { item ->
+                    val prodRef = db.collection("products").document(item.productId)
+                    item to transaction.get(prodRef)
+                }
+
+                val verifiedLines = mutableListOf<OrderLineItem>()
+                var computedSubtotal = 0.0
+
+                for ((item, snap) in productSnaps) {
+                    if (!snap.exists()) {
+                        throw IllegalStateException("${item.productName} is no longer available.")
+                    }
+                    val published = snap.getBoolean("published") ?: false
+                    if (!published) {
+                        throw IllegalStateException("${item.productName} is no longer published.")
+                    }
+                    val currentStock = snap.getLong("stock") ?: 0L
+                    val currentSold = snap.getLong("soldCount") ?: 0L
+                    val livePrice = snap.getDouble("price") ?: item.unitPrice
+                    val liveName = snap.getString("name") ?: item.productName
+                    val liveImages = (snap.get("images") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                    val liveImage = liveImages.firstOrNull() ?: item.productImage.orEmpty()
+
+                    if (item.quantity <= 0L) {
+                        throw IllegalStateException("Invalid quantity for $liveName.")
+                    }
+                    if (currentStock < item.quantity) {
+                        throw IllegalStateException(
+                            if (currentStock <= 0L) "$liveName is out of stock."
+                            else "Insufficient stock for $liveName (only $currentStock left)."
+                        )
+                    }
+
+                    val lineSubtotal = livePrice * item.quantity
+                    computedSubtotal += lineSubtotal
+                    verifiedLines.add(
+                        OrderLineItem(
+                            productId = item.productId,
+                            productName = liveName,
+                            productImage = liveImage,
+                            unitPrice = livePrice,
+                            quantity = item.quantity,
+                            subtotal = lineSubtotal
+                        )
+                    )
+
+                    // Update stock & sold count atomically
+                    val newStock = currentStock - item.quantity
+                    val newSoldCount = currentSold + item.quantity
+                    transaction.update(
+                        snap.reference,
+                        mapOf(
+                            "stock" to newStock,
+                            "soldCount" to newSoldCount,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+
+                val finalTotal = computedSubtotal + shippingFee
+                val initialPaymentStatus = if (paymentMethod == PaymentMethod.GCASH) {
+                    PaymentStatus.PENDING_VERIFICATION.name
+                } else {
+                    PaymentStatus.UNPAID.name
+                }
+
+                val orderPayload = mutableMapOf<String, Any>(
+                    "orderNumber" to orderNumber,
+                    "userId" to uid,
+                    "customerName" to address.fullName.trim().take(100),
+                    "customerEmail" to customerEmail.take(150),
+                    "contactNumber" to address.contactNumber.trim().take(20),
+                    "deliveryAddress" to address.toFirestoreMap(),
+                    "items" to verifiedLines.map { it.toFirestoreMap() },
+                    "subtotalAmount" to computedSubtotal,
+                    "shippingFee" to shippingFee,
+                    "totalAmount" to finalTotal,
+                    "paymentMethod" to paymentMethod.name,
+                    "paymentStatus" to initialPaymentStatus,
+                    "paymentVerified" to false,
+                    "orderStatus" to OrderStatus.PENDING.name,
+                    "statusUpdatedAt" to FieldValue.serverTimestamp(),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (paymentMethod == PaymentMethod.GCASH) {
+                    orderPayload["paymentReferenceNumber"] = gcashReferenceNumber!!.trim().take(100)
+                    orderPayload["paymentProofImage"] = gcashProofImage!!.take(350_000)
+                }
+                transaction.set(orderRef, orderPayload)
+
+                // Create payment record
+                val paymentRef = db.collection("payment_records").document(orderId)
+                val paymentPayload = mutableMapOf<String, Any>(
+                    "orderId" to orderId,
+                    "orderNumber" to orderNumber,
+                    "userId" to uid,
+                    "customerName" to address.fullName.trim().take(100),
+                    "paymentMethod" to paymentMethod.name,
+                    "amount" to finalTotal,
+                    "status" to initialPaymentStatus,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (paymentMethod == PaymentMethod.GCASH) {
+                    paymentPayload["referenceNumber"] = gcashReferenceNumber!!.trim().take(100)
+                    paymentPayload["proofImage"] = gcashProofImage!!.take(350_000)
+                }
+                transaction.set(paymentRef, paymentPayload)
+
+                // Create initial order status history entry
+                val historyRef = db.collection("order_status_history").document()
+                val initialNote = if (paymentMethod == PaymentMethod.GCASH) {
+                    "Order placed with GCash payment proof (Pending Verification)."
+                } else {
+                    "Order placed with Cash on Delivery (COD)."
+                }
+                transaction.set(
+                    historyRef,
+                    mapOf(
+                        "orderId" to orderId,
+                        "orderNumber" to orderNumber,
+                        "userId" to uid,
+                        "status" to OrderStatus.PENDING.name,
+                        "paymentStatus" to initialPaymentStatus,
+                        "note" to initialNote,
+                        "updatedByUid" to uid,
+                        "updatedByEmail" to customerEmail.take(150),
+                        "updatedByRole" to "customer",
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+
+                // Create initial customer notification
+                val notifRef = db.collection("notifications").document()
+                transaction.set(
+                    notifRef,
+                    mapOf(
+                        "userId" to uid,
+                        "orderId" to orderId,
+                        "orderNumber" to orderNumber,
+                        "title" to "Order Placed: $orderNumber",
+                        "message" to "Thank you! Your order totaling ₱${String.format(Locale.US, "%.2f", finalTotal)} is now Pending.",
+                        "type" to "ORDER_PLACED",
+                        "read" to false,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+
+                // Clear purchased items from cart
+                if (clearCartItems) {
+                    itemsToBuy.forEach { item ->
+                        transaction.delete(
+                            db.collection("carts").document(uid).collection("items").document(item.productId)
+                        )
+                    }
+                }
+
+                // Optionally save address
+                if (saveAddressForFuture) {
+                    transaction.update(
+                        db.collection("users").document(uid),
+                        mapOf(
+                            "fullName" to address.fullName.trim().take(100),
+                            "savedAddress" to address.toFirestoreMap(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }.await()
+
+            Result.success(orderNumber)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, orderRef.path)
+            Result.failure(e)
+        }
+    }
+
+    // --- CUSTOMER ORDERS & NOTIFICATIONS ---
+
+    fun observeCustomerOrders(userId: String): Flow<List<Order>> = flow {
+        if (userId.isBlank()) {
+            emit(emptyList())
+            return@flow
+        }
+        val path = "orders"
+        emitAll(
+            db.collection("orders")
+                .whereEqualTo("userId", userId)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(Order::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeCustomerOrderHistory(userId: String): Flow<List<OrderStatusHistory>> = flow {
+        if (userId.isBlank()) {
+            emit(emptyList())
+            return@flow
+        }
+        val path = "order_status_history"
+        emitAll(
+            db.collection("order_status_history")
+                .whereEqualTo("userId", userId)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(OrderStatusHistory::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeNotifications(userId: String): Flow<List<CustomerNotification>> = flow {
+        if (userId.isBlank()) {
+            emit(emptyList())
+            return@flow
+        }
+        val path = "notifications"
+        emitAll(
+            db.collection("notifications")
+                .whereEqualTo("userId", userId)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(CustomerNotification::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun markNotificationRead(notificationId: String): Result<Unit> {
+        val path = "notifications/$notificationId"
+        return try {
+            requireUserId()
+            db.collection("notifications").document(notificationId)
+                .update("read", true)
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- ADMIN OBSERVATION STREAMS ---
+
+    fun observeAllOrdersForAdmin(): Flow<List<Order>> = flow {
+        val path = "orders"
+        emitAll(
+            db.collection("orders")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(Order::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeAllOrderHistoryForAdmin(): Flow<List<OrderStatusHistory>> = flow {
+        val path = "order_status_history"
+        emitAll(
+            db.collection("order_status_history")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(OrderStatusHistory::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeAllCustomersForAdmin(): Flow<List<UserProfile>> = flow {
+        val path = "users"
+        emitAll(
+            db.collection("users")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeAllAdmins(): Flow<List<AdminUser>> = flow {
+        val path = "admins"
+        emitAll(
+            db.collection("admins")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(AdminUser::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedBy { it.email }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    // --- ADMIN ORDER & PAYMENT ACTIONS ---
+
+    suspend fun verifyGcashPayment(order: Order, approved: Boolean, note: String = ""): Result<Unit> {
+        val adminUser = auth.currentUser ?: return Result.failure(IllegalStateException("Admin must be signed in"))
+        val adminEmail = adminUser.email ?: adminUser.uid
+        val orderRef = db.collection("orders").document(order.id)
+        val paymentRef = db.collection("payment_records").document(order.id)
+
+        return try {
+            val newPaymentStatus = if (approved) PaymentStatus.VERIFIED.name else PaymentStatus.REJECTED.name
+            val nextOrderStatus = if (approved && order.orderStatus == OrderStatus.PENDING.name) {
+                OrderStatus.CONFIRMED.name
+            } else {
+                order.orderStatus
+            }
+            val historyNote = when {
+                approved && note.isNotBlank() -> "GCash payment verified: $note"
+                approved -> "GCash payment verified by administrator."
+                note.isNotBlank() -> "GCash payment rejected: $note"
+                else -> "GCash payment proof rejected by administrator."
+            }
+
+            val batch = db.batch()
+            batch.update(
+                orderRef,
+                mapOf(
+                    "paymentStatus" to newPaymentStatus,
+                    "paymentVerified" to approved,
+                    "orderStatus" to nextOrderStatus,
+                    "verifiedByAdminUid" to adminUser.uid,
+                    "verifiedByAdminEmail" to adminEmail.take(150),
+                    "statusUpdatedAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(
+                paymentRef,
+                mapOf(
+                    "status" to newPaymentStatus,
+                    "verifiedByAdminUid" to adminUser.uid,
+                    "verifiedByAdminEmail" to adminEmail.take(150),
+                    "verifiedAt" to FieldValue.serverTimestamp(),
+                    "notes" to historyNote.take(300),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.set(
+                db.collection("order_status_history").document(),
+                mapOf(
+                    "orderId" to order.id,
+                    "orderNumber" to order.orderNumber,
+                    "userId" to order.userId,
+                    "status" to nextOrderStatus,
+                    "paymentStatus" to newPaymentStatus,
+                    "note" to historyNote.take(300),
+                    "updatedByUid" to adminUser.uid,
+                    "updatedByEmail" to adminEmail.take(150),
+                    "updatedByRole" to "admin",
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.set(
+                db.collection("notifications").document(),
+                mapOf(
+                    "userId" to order.userId,
+                    "orderId" to order.id,
+                    "orderNumber" to order.orderNumber,
+                    "title" to if (approved) "GCash Verified: ${order.orderNumber}" else "Payment Issue: ${order.orderNumber}",
+                    "message" to historyNote.take(400),
+                    "type" to if (approved) "PAYMENT_VERIFIED" else "PAYMENT_REJECTED",
+                    "read" to false,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, orderRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateOrderStatus(
+        order: Order,
+        newStatus: OrderStatus,
+        reasonOrNote: String = ""
+    ): Result<Unit> {
+        val adminUser = auth.currentUser ?: return Result.failure(IllegalStateException("Admin must be signed in"))
+        val adminEmail = adminUser.email ?: adminUser.uid
+        val orderRef = db.collection("orders").document(order.id)
+        val paymentRef = db.collection("payment_records").document(order.id)
+
+        return try {
+            if (newStatus == OrderStatus.CANCELLED && reasonOrNote.isBlank()) {
+                return Result.failure(IllegalArgumentException("Please provide a cancellation reason."))
+            }
+
+            val markCodPaid = newStatus == OrderStatus.DELIVERED &&
+                order.paymentMethod == PaymentMethod.COD.name
+            val finalPaymentStatus = if (markCodPaid) PaymentStatus.PAID.name else order.paymentStatus
+            val finalPaymentVerified = if (markCodPaid) true else order.paymentVerified
+
+            val noteText = when (newStatus) {
+                OrderStatus.CANCELLED -> "Order cancelled: ${reasonOrNote.trim()}"
+                OrderStatus.CONFIRMED -> reasonOrNote.trim().ifBlank { "Order confirmed by MINE'S MK WATCH SHOP." }
+                OrderStatus.PREPARING -> reasonOrNote.trim().ifBlank { "Your items are being carefully packed." }
+                OrderStatus.SHIPPED -> reasonOrNote.trim().ifBlank { "Order handed over to courier and is on the way." }
+                OrderStatus.DELIVERED -> reasonOrNote.trim().ifBlank { "Order successfully delivered." }
+                OrderStatus.PENDING -> reasonOrNote.trim().ifBlank { "Order returned to Pending." }
+            }
+
+            db.runTransaction { transaction ->
+                val orderSnap = transaction.get(orderRef)
+                if (!orderSnap.exists()) {
+                    throw IllegalStateException("Order no longer exists.")
+                }
+                val previousStatus = orderSnap.getString("orderStatus") ?: OrderStatus.PENDING.name
+
+                // Read products first if restoring stock on transition into CANCELLED
+                val productRestores = if (newStatus == OrderStatus.CANCELLED && previousStatus != OrderStatus.CANCELLED.name) {
+                    order.items.mapNotNull { line ->
+                        if (line.productId.isBlank()) null
+                        else {
+                            val prodRef = db.collection("products").document(line.productId)
+                            line to transaction.get(prodRef)
+                        }
+                    }
+                } else {
+                    emptyList()
+                }
+
+                for ((line, prodSnap) in productRestores) {
+                    if (prodSnap.exists()) {
+                        val currentStock = prodSnap.getLong("stock") ?: 0L
+                        val currentSold = prodSnap.getLong("soldCount") ?: 0L
+                        transaction.update(
+                            prodSnap.reference,
+                            mapOf(
+                                "stock" to (currentStock + line.quantity),
+                                "soldCount" to (currentSold - line.quantity).coerceAtLeast(0L),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                }
+
+                val orderUpdates = mutableMapOf<String, Any>(
+                    "orderStatus" to newStatus.name,
+                    "paymentStatus" to finalPaymentStatus,
+                    "paymentVerified" to finalPaymentVerified,
+                    "statusUpdatedAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (newStatus == OrderStatus.CANCELLED) {
+                    orderUpdates["cancellationReason"] = reasonOrNote.trim().take(300)
+                }
+                if (markCodPaid) {
+                    orderUpdates["verifiedByAdminUid"] = adminUser.uid
+                    orderUpdates["verifiedByAdminEmail"] = adminEmail.take(150)
+                }
+                transaction.update(orderRef, orderUpdates)
+
+                if (markCodPaid) {
+                    transaction.update(
+                        paymentRef,
+                        mapOf(
+                            "status" to PaymentStatus.PAID.name,
+                            "verifiedByAdminUid" to adminUser.uid,
+                            "verifiedByAdminEmail" to adminEmail.take(150),
+                            "verifiedAt" to FieldValue.serverTimestamp(),
+                            "notes" to "Cash on Delivery collected upon delivery.",
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+
+                transaction.set(
+                    db.collection("order_status_history").document(),
+                    mapOf(
+                        "orderId" to order.id,
+                        "orderNumber" to order.orderNumber,
+                        "userId" to order.userId,
+                        "status" to newStatus.name,
+                        "paymentStatus" to finalPaymentStatus,
+                        "note" to noteText.take(300),
+                        "updatedByUid" to adminUser.uid,
+                        "updatedByEmail" to adminEmail.take(150),
+                        "updatedByRole" to "admin",
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+
+                val notifTitle = when (newStatus) {
+                    OrderStatus.CONFIRMED -> "Order Confirmed: ${order.orderNumber}"
+                    OrderStatus.PREPARING -> "Order Preparing: ${order.orderNumber}"
+                    OrderStatus.SHIPPED -> "Order Shipped: ${order.orderNumber}"
+                    OrderStatus.DELIVERED -> "Order Delivered: ${order.orderNumber}"
+                    OrderStatus.CANCELLED -> "Order Cancelled: ${order.orderNumber}"
+                    OrderStatus.PENDING -> "Order Update: ${order.orderNumber}"
+                }
+
+                transaction.set(
+                    db.collection("notifications").document(),
+                    mapOf(
+                        "userId" to order.userId,
+                        "orderId" to order.id,
+                        "orderNumber" to order.orderNumber,
+                        "title" to notifTitle.take(120),
+                        "message" to noteText.take(400),
+                        "type" to "ORDER_${newStatus.name}",
+                        "read" to false,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, orderRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun grantAdminByUid(adminUid: String, email: String, displayName: String): Result<Unit> {
+        val path = "admins/$adminUid"
+        return try {
+            requireUserId()
+            val cleanUid = adminUid.trim()
+            require(cleanUid.isNotEmpty() && cleanUid.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
+                "Enter a valid Firebase User UID"
+            }
+            require(email.contains("@")) { "Enter a valid email address" }
+            db.collection("admins").document(cleanUid).set(
+                mapOf(
+                    "adminId" to cleanUid,
+                    "email" to email.trim().take(150),
+                    "displayName" to displayName.trim().ifBlank { email.substringBefore("@") }.take(100),
+                    "active" to true,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+}
