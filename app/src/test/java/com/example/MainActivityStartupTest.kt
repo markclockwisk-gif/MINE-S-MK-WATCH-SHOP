@@ -81,4 +81,29 @@ class MainActivityStartupTest {
             composeRule.onNodeWithTag("admin_access_denied_banner").assertIsDisplayed()
         }
     }
+
+    @Test
+    fun authDiagnostics_verifyWebClientIdAndErrorCodeFormatting() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val clientId = com.example.data.AuthManager.resolveWebClientId(ctx)
+        org.junit.Assert.assertEquals(
+            "909123965272-pasgd6pudfrn1552n8vdqio05cvi08m7.apps.googleusercontent.com",
+            clientId
+        )
+
+        val err = androidx.credentials.exceptions.GetCredentialCustomException(
+            type = "com.google.android.libraries.identity.googleid.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL",
+            errorMessage = "[28444] Developer console is not set up correctly."
+        )
+        val formatted = com.example.data.AuthManager.formatGoogleSignInError(
+            error = err,
+            certInfo = com.example.data.AuthManager.ApkCertFingerprints(
+                sha1 = "18:CF:95:DD:3A:AD:12:18:74:74:1A:50:21:6E:44:45:11:2E:6A:50",
+                sha256 = "AA:50:B2:BC:60:24:B8:11:E3:20:DE:09:26:21:75:AC:74:AC:FB:77:C2:FF:94:6E:FA:9E:D7:10:17:58:F7:D4"
+            )
+        )
+        org.junit.Assert.assertTrue(formatted.contains("SHA-1"))
+        org.junit.Assert.assertTrue(formatted.contains("28444"))
+        org.junit.Assert.assertTrue(formatted.contains("18:CF:95:DD:3A:AD:12:18:74:74:1A:50:21:6E:44:45:11:2E:6A:50"))
+    }
 }
