@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "909123965272",
+    "project_id": "mine-s-mk-watch-shop",
+    "storage_bucket": "mine-s-mk-watch-shop.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:909123965272:android:ae4baf09b50c18a61fd52d",
+        "android_client_info": {
+          "package_name": "com.aistudio.mkshop.v7k2mp"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "909123965272-pasgd6pudfrn1552n8vdqio05cvi08m7.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCpClKIS3vtvmB7sVT4-dTofpL5WLDWwho"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "909123965272-pasgd6pudfrn1552n8vdqio05cvi08m7.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
