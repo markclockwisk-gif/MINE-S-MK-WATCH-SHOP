@@ -43,4 +43,42 @@ class MainActivityStartupTest {
             composeRule.onNodeWithText("MINE'S MK WATCH SHOP").assertIsDisplayed()
         }
     }
+
+    @Test
+    fun googleSignInButton_whenClicked_triggersAuthFlowAndShowsErrorWhenUnavailable() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        FirebaseApp.getApps(ctx).toList().forEach { it.delete() }
+
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("google_sign_in_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                runCatching {
+                    composeRule.onNodeWithTag("customer_auth_error_banner").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithTag("customer_auth_error_banner").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun adminGoogleSignInButton_whenClicked_triggersAuthFlowAndShowsErrorWhenUnavailable() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        FirebaseApp.getApps(ctx).toList().forEach { it.delete() }
+
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("open_admin_login_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("admin_google_sign_in_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                runCatching {
+                    composeRule.onNodeWithTag("admin_access_denied_banner").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithTag("admin_access_denied_banner").assertIsDisplayed()
+        }
+    }
 }

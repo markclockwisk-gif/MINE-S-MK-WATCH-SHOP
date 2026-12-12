@@ -58,7 +58,6 @@ import com.example.data.AuthManager
 import com.example.ui.theme.Emerald100
 import com.example.ui.theme.Emerald50
 import com.example.ui.theme.Emerald700
-import com.example.ui.theme.Emerald800
 import com.example.ui.theme.Red100
 import com.example.ui.theme.Red600
 import com.example.ui.theme.Slate500
@@ -76,19 +75,18 @@ fun CustomerAuthScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val scrollState = rememberScrollState()
+    val credentialManager = remember(context) {
+        runCatching { CredentialManager.create(context) }.getOrNull()
+    }
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        AuthManager.attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {},
-            scope = scope
-        )
+    LaunchedEffect(errorMessage) {
+        if (!errorMessage.isNullOrBlank()) {
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
     }
 
     Box(
@@ -107,7 +105,7 @@ fun CustomerAuthScreen(
             modifier = Modifier
                 .widthIn(max = 480.dp)
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 28.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
@@ -162,7 +160,7 @@ fun CustomerAuthScreen(
                 )
             }
 
-            Spacer(Modifier.height(36.dp))
+            Spacer(Modifier.height(28.dp))
 
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -172,13 +170,15 @@ fun CustomerAuthScreen(
                     Surface(
                         color = Red100,
                         shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Red600.copy(alpha = 0.3f)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = 14.dp)
+                            .testTag("customer_auth_error_banner")
                     ) {
                         Text(
                             text = errorMessage!!,
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                             color = Red600,
                             modifier = Modifier.padding(12.dp)
                         )
@@ -210,7 +210,9 @@ fun CustomerAuthScreen(
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = WatchCharcoal,
-                        contentColor = WhitePure
+                        contentColor = WhitePure,
+                        disabledContainerColor = WatchCharcoal.copy(alpha = 0.78f),
+                        disabledContentColor = WhitePure
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -218,11 +220,22 @@ fun CustomerAuthScreen(
                         .testTag("google_sign_in_button")
                 ) {
                     if (isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(22.dp),
-                            color = WhitePure,
-                            strokeWidth = 2.dp
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = WhitePure,
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "Opening Google Sign-In...",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = WhitePure
+                            )
+                        }
                     } else {
                         Text(
                             text = "Sign in with Google",
@@ -235,6 +248,7 @@ fun CustomerAuthScreen(
 
                 OutlinedButton(
                     onClick = onOpenAdminLogin,
+                    enabled = !isLoading,
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.2.dp, WatchPeachBorder),
                     colors = ButtonDefaults.outlinedButtonColors(
@@ -277,10 +291,20 @@ fun AdminAuthScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val scrollState = rememberScrollState()
+    val credentialManager = remember(context) {
+        runCatching { CredentialManager.create(context) }.getOrNull()
+    }
 
     var isLoading by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
+    val combinedError = accessDeniedMessage ?: localError
+
+    LaunchedEffect(combinedError) {
+        if (!combinedError.isNullOrBlank()) {
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -294,7 +318,7 @@ fun AdminAuthScreen(
             modifier = Modifier
                 .widthIn(max = 520.dp)
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -372,7 +396,6 @@ fun AdminAuthScreen(
                 Spacer(Modifier.height(12.dp))
             }
 
-            val combinedError = accessDeniedMessage ?: localError
             if (!combinedError.isNullOrBlank()) {
                 Surface(
                     color = Red100,
@@ -414,18 +437,34 @@ fun AdminAuthScreen(
                 },
                 enabled = !isLoading && !isCheckingAdmin,
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = WatchCharcoal),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = WatchCharcoal,
+                    contentColor = WhitePure,
+                    disabledContainerColor = WatchCharcoal.copy(alpha = 0.78f),
+                    disabledContentColor = WhitePure
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp)
                     .testTag("admin_google_sign_in_button")
             ) {
                 if (isLoading || isCheckingAdmin) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(22.dp),
-                        color = WhitePure,
-                        strokeWidth = 2.dp
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            color = WhitePure,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = if (isCheckingAdmin) "Verifying administrator..." else "Opening Google Sign-In...",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = WhitePure
+                        )
+                    }
                 } else {
                     Text(
                         text = if (currentSignedInEmail.isNullOrBlank()) "Sign in with Google" else "Switch Google Account",
