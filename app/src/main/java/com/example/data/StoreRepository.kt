@@ -19,6 +19,7 @@ import com.example.model.Product
 import com.example.model.StoreCategory
 import com.example.model.UserProfile
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -41,18 +42,29 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
+sealed interface AdminVerificationResult {
+    data object Authorized : AdminVerificationResult
+    data object Denied : AdminVerificationResult
+    data class InfrastructureError(val message: String, val code: String? = null) : AdminVerificationResult
+}
+
 class StoreRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
 ) {
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        context.applicationContext.getString(R.string.firestore_database_id).trim().let { dbId ->
+            if (dbId.isNotEmpty() && !dbId.equals("(default)", ignoreCase = true)) {
+                FirebaseFirestore.getInstance(dbId)
+            } else {
+                FirebaseFirestore.getInstance()
+            }
+        }
     )
 
     companion object {
         private const val STORE_CONFIG_ID = "store_config"
+        const val OFFICIAL_ADMIN_EMAIL = "casinoplusincphilippines@gmail.com"
     }
 
     private fun requireUserId(): String {
@@ -159,15 +171,15 @@ class StoreRepository(
 
     // --- ADMIN ROLE VERIFICATION ---
 
-    suspend fun verifyIsAdmin(logDenied: Boolean = true): Boolean {
-        val user = auth.currentUser ?: return false
+    suspend fun verifyIsAdmin(logDenied: Boolean = true): Boolean =
+        verifyAdminAccess(logDenied) == AdminVerificationResult.Authorized
+
+    suspend fun verifyAdminAccess(logDenied: Boolean = true): AdminVerificationResult {
+        val user = auth.currentUser ?: return AdminVerificationResult.Denied
         val path = "admins"
         return try {
-            // Refresh Firebase Auth ID token from server to capture latest custom claims & verified email
-            val tokenResult = user.getIdToken(true).await()
-            val claims = tokenResult.claims
-            val hasAdminClaim = (claims["admin"] as? Boolean == true) ||
-                (claims["role"] as? String == "admin")
+            // Refresh Firebase Auth ID token from server to verify latest verified email & session
+            user.getIdToken(true).await()
 
             // Enforce trusted server-side check through Firestore Security Rules (Source.SERVER)
             db.collection("admins")
@@ -175,47 +187,91 @@ class StoreRepository(
                 .get(Source.SERVER)
                 .await()
 
+            val email = user.email?.trim().orEmpty()
+            val isOfficialVerifiedAdmin = user.isEmailVerified &&
+                email.equals(OFFICIAL_ADMIN_EMAIL, ignoreCase = true)
+            if (!isOfficialVerifiedAdmin) {
+                return AdminVerificationResult.Denied
+            }
+
             val ownAdminDoc = db.collection("admins")
                 .document(user.uid)
                 .get(Source.SERVER)
                 .await()
 
-            if (ownAdminDoc.exists() && ownAdminDoc.getBoolean("active") == false && !hasAdminClaim) {
-                return false
-            }
-
             if (!ownAdminDoc.exists()) {
-                val email = user.email?.trim().orEmpty()
-                if (email.contains("@")) {
-                    try {
-                        val displayName = user.displayName?.takeIf { it.isNotBlank() }
-                            ?: email.substringBefore("@")
-                        db.collection("admins").document(user.uid).set(
-                            mapOf(
-                                "adminId" to user.uid,
-                                "email" to email.take(150),
-                                "displayName" to displayName.take(100),
-                                "active" to true,
-                                "createdAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // Non-fatal audit record sync; server rules already verified admin access
-                    }
+                try {
+                    val displayName = user.displayName?.takeIf { it.isNotBlank() }
+                        ?: OFFICIAL_ADMIN_EMAIL.substringBefore("@")
+                    db.collection("admins").document(user.uid).set(
+                        mapOf(
+                            "adminId" to user.uid,
+                            "email" to OFFICIAL_ADMIN_EMAIL,
+                            "displayName" to displayName.take(100),
+                            "active" to true,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Non-fatal audit record sync; server rules already verified admin access
                 }
             }
-            true
+            AdminVerificationResult.Authorized
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (logDenied) {
+            val classified = classifyAdminException(e)
+            if (logDenied || classified is AdminVerificationResult.InfrastructureError) {
                 handleFirestoreError(e, OperationType.LIST, path)
             }
-            false
+            classified
         }
+    }
+
+    internal fun classifyAdminException(error: Throwable): AdminVerificationResult {
+        val root = generateSequence(error) { it.cause }.lastOrNull { it !is CancellationException } ?: error
+        val firestoreErr = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+
+        if (firestoreErr != null) {
+            return when (firestoreErr.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED,
+                FirebaseFirestoreException.Code.UNAUTHENTICATED -> AdminVerificationResult.Denied
+
+                FirebaseFirestoreException.Code.NOT_FOUND -> AdminVerificationResult.InfrastructureError(
+                    message = "Firestore database not found for project mine-s-mk-watch-shop. Ensure the (default) Firestore database is created and firestore.rules are deployed.",
+                    code = firestoreErr.code.name
+                )
+
+                FirebaseFirestoreException.Code.UNAVAILABLE,
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> AdminVerificationResult.InfrastructureError(
+                    message = "Unable to reach Firestore to verify administrator access (${firestoreErr.code.name}). Check your internet connection and retry.",
+                    code = firestoreErr.code.name
+                )
+
+                else -> AdminVerificationResult.InfrastructureError(
+                    message = firestoreErr.localizedMessage
+                        ?: "Firestore error while verifying administrator access (${firestoreErr.code.name}).",
+                    code = firestoreErr.code.name
+                )
+            }
+        }
+
+        if (root is FirebaseNetworkException || error is FirebaseNetworkException) {
+            return AdminVerificationResult.InfrastructureError(
+                message = "Network error while verifying administrator access. Check your internet connection and retry.",
+                code = "NETWORK_ERROR"
+            )
+        }
+
+        return AdminVerificationResult.InfrastructureError(
+            message = root.localizedMessage ?: "Unable to verify administrator access right now.",
+            code = root::class.java.simpleName
+        )
     }
 
     // --- APP SETTINGS & CATEGORIES ---
@@ -1400,34 +1456,6 @@ class StoreRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, orderRef.path)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun grantAdminByUid(adminUid: String, email: String, displayName: String): Result<Unit> {
-        val path = "admins/$adminUid"
-        return try {
-            requireUserId()
-            val cleanUid = adminUid.trim()
-            require(cleanUid.isNotEmpty() && cleanUid.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
-                "Enter a valid Firebase User UID"
-            }
-            require(email.contains("@")) { "Enter a valid email address" }
-            db.collection("admins").document(cleanUid).set(
-                mapOf(
-                    "adminId" to cleanUid,
-                    "email" to email.trim().take(150),
-                    "displayName" to displayName.trim().ifBlank { email.substringBefore("@") }.take(100),
-                    "active" to true,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
             Result.failure(e)
         }
     }

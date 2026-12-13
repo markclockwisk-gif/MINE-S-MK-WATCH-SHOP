@@ -7,10 +7,11 @@ const { test, before, after, beforeEach } = require("node:test");
 const fs = require("node:fs");
 
 let testEnv;
-const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
+const PROJECT_ID = process.env.GCP_PROJECT || "mine-s-mk-watch-shop";
 const ALICE_UID = "alice_uid_01";
 const BOB_UID = "bob_uid_02";
-const ADMIN_UID = "admin_uid_99";
+const OFFICIAL_ADMIN_UID = "official_admin_uid";
+const OFFICIAL_ADMIN_EMAIL = "casinoplusincphilippines@gmail.com";
 
 const [emulatorHost, emulatorPortStr] = (process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085").split(":");
 const emulatorPort = parseInt(emulatorPortStr, 10);
@@ -28,6 +29,13 @@ function validDeliveryAddress(name = "Alice Reyes") {
     zipCode: "1234",
     fullAddress: "12B, Rizal Ave, Purok 3, Brgy. San Isidro, Makati City, Metro Manila, 1234",
   };
+}
+
+function officialAdminContext() {
+  return testEnv.authenticatedContext(OFFICIAL_ADMIN_UID, {
+    email: OFFICIAL_ADMIN_EMAIL,
+    email_verified: true,
+  });
 }
 
 before(async () => {
@@ -59,10 +67,14 @@ test("Unauthenticated users cannot read or write any collection", async () => {
   await assertFails(unauthDb.collection("products").where("published", "==", true).get());
   await assertFails(unauthDb.collection("orders").get());
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(unauthDb.collection("admins").get());
 });
 
 test("Customer cannot escalate role or register as admin", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true }).firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
   const now = new Date(Date.now() - 1000);
 
   // Role 'admin' rejected on /users/{uid}
@@ -102,29 +114,21 @@ test("Customer cannot escalate role or register as admin", async () => {
   );
 });
 
-test("Products: admin CRUD succeeds; customers only list published and cannot edit prices", async () => {
+test("Products: verified official admin CRUD succeeds; customers only list published and cannot edit prices", async () => {
   const now = new Date(Date.now() - 2000);
-  await testEnv.withSecurityRulesDisabled(async (ctx) => {
-    await ctx.firestore().collection("admins").doc(ADMIN_UID).set({
-      adminId: ADMIN_UID,
-      email: "admin@mkshop.ph",
-      displayName: "Admin",
-      active: true,
-      createdAt: now,
-      updatedAt: now,
-    });
-  });
-
-  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const adminDb = officialAdminContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
 
   await assertSucceeds(
     adminDb.collection("products").doc("prod_1").set({
-      name: "Emerald Shirt",
-      description: "Linen shirt",
-      price: 899,
+      name: "MK Emerald Chronograph",
+      description: "Stainless steel timepiece",
+      price: 4999,
       stock: 10,
-      category: "Clothing",
+      category: "Watches",
       images: ["https://example.com/a.jpg"],
       published: true,
       featured: true,
@@ -167,22 +171,17 @@ test("Products: admin CRUD succeeds; customers only list published and cannot ed
   );
 });
 
-test("Orders: customer can create PENDING unverified order and read own; only admin can verify GCash or change order status", async () => {
+test("Orders: customer can create PENDING unverified order and read own; only official verified admin can verify GCash or change order status", async () => {
   const now = new Date(Date.now() - 2000);
-  await testEnv.withSecurityRulesDisabled(async (ctx) => {
-    await ctx.firestore().collection("admins").doc(ADMIN_UID).set({
-      adminId: ADMIN_UID,
-      email: "admin@mkshop.ph",
-      displayName: "Admin",
-      active: true,
-      createdAt: now,
-      updatedAt: now,
-    });
-  });
-
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
-  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, {
+    email: "bob@example.com",
+    email_verified: true,
+  }).firestore();
+  const adminDb = officialAdminContext().firestore();
 
   // Customer cannot create pre-verified GCash order
   await assertFails(
@@ -193,10 +192,10 @@ test("Orders: customer can create PENDING unverified order and read own; only ad
       customerEmail: "alice@example.com",
       contactNumber: "09171234567",
       deliveryAddress: validDeliveryAddress(),
-      items: [{ productId: "prod_1", productName: "Shirt", productImage: "", unitPrice: 899, quantity: 1, subtotal: 899 }],
-      subtotalAmount: 899,
+      items: [{ productId: "prod_1", productName: "MK Watch", productImage: "", unitPrice: 4999, quantity: 1, subtotal: 4999 }],
+      subtotalAmount: 4999,
       shippingFee: 85,
-      totalAmount: 984,
+      totalAmount: 5084,
       paymentMethod: "GCASH",
       paymentStatus: "VERIFIED",
       paymentVerified: true,
@@ -216,10 +215,10 @@ test("Orders: customer can create PENDING unverified order and read own; only ad
       customerEmail: "alice@example.com",
       contactNumber: "09171234567",
       deliveryAddress: validDeliveryAddress(),
-      items: [{ productId: "prod_1", productName: "Shirt", productImage: "", unitPrice: 899, quantity: 1, subtotal: 899 }],
-      subtotalAmount: 899,
+      items: [{ productId: "prod_1", productName: "MK Watch", productImage: "", unitPrice: 4999, quantity: 1, subtotal: 4999 }],
+      subtotalAmount: 4999,
       shippingFee: 85,
-      totalAmount: 984,
+      totalAmount: 5084,
       paymentMethod: "GCASH",
       paymentStatus: "PENDING_VERIFICATION",
       paymentVerified: false,
@@ -247,50 +246,74 @@ test("Orders: customer can create PENDING unverified order and read own; only ad
     })
   );
 
-  // Admin can verify payment and confirm order
+  // Official verified admin can verify payment and confirm order
   await assertSucceeds(
     adminDb.collection("orders").doc("ord_1").update({
       paymentStatus: "VERIFIED",
       paymentVerified: true,
       orderStatus: "CONFIRMED",
-      verifiedByAdminUid: ADMIN_UID,
-      verifiedByAdminEmail: "admin@mkshop.ph",
+      verifiedByAdminUid: OFFICIAL_ADMIN_UID,
+      verifiedByAdminEmail: OFFICIAL_ADMIN_EMAIL,
       statusUpdatedAt: new Date(Date.now() - 500),
       updatedAt: new Date(Date.now() - 500),
     })
   );
 });
 
-test("Official admin email (verified) and custom-claim admin succeed; spoofed or unauthorized Gmail fails", async () => {
+test("Only verified casinoplusincphilippines@gmail.com has admin access; custom claims, pre-seeded admin docs, spoofed unverified emails, and other accounts are denied", async () => {
   const now = new Date(Date.now() - 2000);
 
   // Authorized official admin with email_verified: true
-  const officialAdminDb = testEnv.authenticatedContext("official_admin_uid", {
-    email: "casinoplusincphilippines@gmail.com",
-    email_verified: true,
-  }).firestore();
+  const officialAdminDb = officialAdminContext().firestore();
 
   // Spoofed official admin with email_verified: false
   const spoofedAdminDb = testEnv.authenticatedContext("spoof_uid", {
-    email: "casinoplusincphilippines@gmail.com",
+    email: OFFICIAL_ADMIN_EMAIL,
     email_verified: false,
   }).firestore();
 
-  // Unauthorized Gmail account (and old email)
+  // Unauthorized Gmail account
   const otherGmailDb = testEnv.authenticatedContext("other_gmail_uid", {
     email: "otheruser@gmail.com",
     email_verified: true,
   }).firestore();
 
-  // Firebase Auth custom claim admin
+  // Firebase Auth custom claim admin on non-official email must be REJECTED
   const customClaimAdminDb = testEnv.authenticatedContext("claim_admin_uid", {
     email: "delegate@gmail.com",
     email_verified: true,
     admin: true,
+    role: "admin",
   }).firestore();
 
-  // Official verified admin can list /admins, create products, list all orders, update settings
+  // Pre-seeded /admins doc on another account must NOT grant admin privileges
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("admins").doc("seeded_other_uid").set({
+      adminId: "seeded_other_uid",
+      email: "otheradmin@gmail.com",
+      displayName: "Seeded Other Admin",
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+  const seededOtherAdminDb = testEnv.authenticatedContext("seeded_other_uid", {
+    email: "otheradmin@gmail.com",
+    email_verified: true,
+  }).firestore();
+
+  // Official verified admin can list /admins, sync own /admins/{uid} doc, create products, list all orders, update settings
   await assertSucceeds(officialAdminDb.collection("admins").limit(1).get());
+  await assertSucceeds(
+    officialAdminDb.collection("admins").doc(OFFICIAL_ADMIN_UID).set({
+      adminId: OFFICIAL_ADMIN_UID,
+      email: OFFICIAL_ADMIN_EMAIL,
+      displayName: "MINE'S MK Official Admin",
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
   await assertSucceeds(
     officialAdminDb.collection("products").doc("watch_1").set({
       name: "MK Chronograph Rose Gold",
@@ -309,44 +332,44 @@ test("Official admin email (verified) and custom-claim admin succeed; spoofed or
     })
   );
   await assertSucceeds(officialAdminDb.collection("orders").get());
-
-  // Custom-claim admin can also list /admins and all orders
-  await assertSucceeds(customClaimAdminDb.collection("admins").limit(1).get());
-  await assertSucceeds(customClaimAdminDb.collection("orders").get());
-
-  // Spoofed unverified email and unauthorized Gmail are denied
-  await assertFails(spoofedAdminDb.collection("admins").limit(1).get());
-  await assertFails(spoofedAdminDb.collection("orders").get());
-  await assertFails(otherGmailDb.collection("admins").limit(1).get());
-  await assertFails(otherGmailDb.collection("orders").get());
-  await assertFails(otherGmailDb.collection("users").get());
-  await assertFails(
-    otherGmailDb.collection("app_settings").doc("store_config").set({
-      gcashNumber: "09170000000",
-      gcashAccountName: "Attacker",
-      gcashInstructions: "Send money here",
-      shippingFee: 0,
-      freeShippingMinimum: 0,
+  await assertSucceeds(
+    officialAdminDb.collection("app_settings").doc("store_config").set({
+      gcashNumber: "09171234567",
+      gcashAccountName: "MINE'S MK WATCH SHOP",
+      gcashInstructions: "Send payment and upload receipt",
+      shippingFee: 85,
+      freeShippingMinimum: 1500,
       updatedAt: now,
     })
   );
 
-  // Deactivated /admins doc cannot access admin privileges
-  await testEnv.withSecurityRulesDisabled(async (ctx) => {
-    await ctx.firestore().collection("admins").doc("inactive_uid").set({
-      adminId: "inactive_uid",
-      email: "inactive@gmail.com",
-      displayName: "Inactive Admin",
-      active: false,
+  // Even the official admin cannot create /admins documents for any other user or delete /admins docs
+  await assertFails(
+    officialAdminDb.collection("admins").doc("delegate_uid").set({
+      adminId: "delegate_uid",
+      email: "delegate@gmail.com",
+      displayName: "Delegate",
+      active: true,
       createdAt: now,
       updatedAt: now,
-    });
-  });
-  const inactiveDb = testEnv.authenticatedContext("inactive_uid", {
-    email: "inactive@gmail.com",
-    email_verified: true,
-  }).firestore();
-  await assertFails(inactiveDb.collection("admins").limit(1).get());
-  await assertFails(inactiveDb.collection("orders").get());
-});
+    })
+  );
+  await assertFails(officialAdminDb.collection("admins").doc(OFFICIAL_ADMIN_UID).delete());
 
+  // Custom-claim account, pre-seeded /admins doc account, spoofed unverified email, and other Gmail are ALL denied
+  for (const unauthorizedDb of [customClaimAdminDb, seededOtherAdminDb, spoofedAdminDb, otherGmailDb]) {
+    await assertFails(unauthorizedDb.collection("admins").limit(1).get());
+    await assertFails(unauthorizedDb.collection("orders").get());
+    await assertFails(unauthorizedDb.collection("users").get());
+    await assertFails(
+      unauthorizedDb.collection("app_settings").doc("store_config").set({
+        gcashNumber: "09170000000",
+        gcashAccountName: "Attacker",
+        gcashInstructions: "Send money here",
+        shippingFee: 0,
+        freeShippingMinimum: 0,
+        updatedAt: now,
+      })
+    );
+  }
+});

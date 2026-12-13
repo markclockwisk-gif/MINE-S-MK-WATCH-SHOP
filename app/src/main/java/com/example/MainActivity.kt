@@ -75,6 +75,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.AdminVerificationResult
 import com.example.data.AuthManager
 import com.example.data.StoreRepository
 import com.example.data.UiState
@@ -163,7 +164,7 @@ private fun obtainFirestoreSafely(context: Context): Result<FirebaseFirestore> {
     return try {
         val appContext = context.applicationContext ?: context
         val dbId = appContext.getString(R.string.firestore_database_id).trim()
-        val db = if (dbId.isNotEmpty()) {
+        val db = if (dbId.isNotEmpty() && !dbId.equals("(default)", ignoreCase = true)) {
             FirebaseFirestore.getInstance(dbId)
         } else {
             FirebaseFirestore.getInstance()
@@ -359,33 +360,27 @@ private fun MKShopReadyApp() {
         )
 
         var isCheckingAdmin by remember { mutableStateOf(false) }
-        var verifiedAdminAccess by remember { mutableStateOf<Boolean?>(null) }
-        var adminAccessError by remember { mutableStateOf<String?>(null) }
+        var adminVerificationResult by remember { mutableStateOf<AdminVerificationResult?>(null) }
         var adminCheckNonce by remember { mutableStateOf(0) }
 
         LaunchedEffect(wantsAdminPortal, currentUid, adminCheckNonce) {
             if (wantsAdminPortal) {
                 isCheckingAdmin = true
-                adminAccessError = null
-                val allowed = StoreRepository(firestore).verifyIsAdmin(logDenied = true)
-                verifiedAdminAccess = allowed
-                if (!allowed) {
-                    adminAccessError = "ACCESS DENIED. You are not an authorized administrator."
-                }
+                adminVerificationResult = StoreRepository(firestore).verifyAdminAccess(logDenied = true)
                 isCheckingAdmin = false
             } else {
-                verifiedAdminAccess = null
-                adminAccessError = null
+                adminVerificationResult = null
             }
         }
 
         if (wantsAdminPortal) {
             BackHandler { wantsAdminPortal = false }
+            val currentVerification = adminVerificationResult
             when {
-                isCheckingAdmin || verifiedAdminAccess == null -> {
+                isCheckingAdmin || currentVerification == null -> {
                     FullScreenLoading("Verifying administrator privileges...")
                 }
-                verifiedAdminAccess == true -> {
+                currentVerification is AdminVerificationResult.Authorized -> {
                     val adminViewModel: AdminViewModel = viewModel(
                         key = "admin_$currentUid",
                         factory = viewModelFactory {
@@ -401,14 +396,22 @@ private fun MKShopReadyApp() {
                         onSignOut = performSignOut
                     )
                 }
+                currentVerification is AdminVerificationResult.InfrastructureError -> {
+                    StartupRecoveryScreen(
+                        title = "Unable to Verify Administrator Access",
+                        message = currentVerification.message,
+                        onRetry = { adminCheckNonce++ },
+                        onSignOut = performSignOut
+                    )
+                }
                 else -> {
                     AdminAuthScreen(
                         currentSignedInEmail = user.email ?: user.uid,
                         isCheckingAdmin = isCheckingAdmin,
-                        accessDeniedMessage = adminAccessError,
+                        accessDeniedMessage = "ACCESS DENIED. You are not an authorized administrator.",
                         onBackToCustomer = { wantsAdminPortal = false },
                         onAdminSignInSuccess = {
-                            verifiedAdminAccess = null
+                            adminVerificationResult = null
                             wantsAdminPortal = true
                             adminCheckNonce++
                         },
@@ -421,7 +424,7 @@ private fun MKShopReadyApp() {
                 shopViewModel = shopViewModel,
                 userEmail = user.email ?: user.uid,
                 onOpenAdminPortal = {
-                    verifiedAdminAccess = null
+                    adminVerificationResult = null
                     wantsAdminPortal = true
                 },
                 onSignOut = performSignOut

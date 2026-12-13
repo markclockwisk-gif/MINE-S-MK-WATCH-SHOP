@@ -28,31 +28,11 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    function hasAdminClaim() {
-      return isSignedIn() && (
-        request.auth.token.admin == true ||
-        request.auth.token.role == 'admin'
-      );
-    }
-
-    function isBootstrapAdmin() {
+    function isAdmin() {
       return isSignedIn() &&
              request.auth.token.email_verified == true &&
-             request.auth.token.email == 'casinoplusincphilippines@gmail.com';
-    }
-
-    function isAdminDocActive() {
-      return isSignedIn() &&
-             exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true;
-    }
-
-    function isAdmin() {
-      return isSignedIn() && (
-        hasAdminClaim() ||
-        isBootstrapAdmin() ||
-        isAdminDocActive()
-      );
+             request.auth.token.email is string &&
+             request.auth.token.email.lower() == 'casinoplusincphilippines@gmail.com';
     }
 
     // --- VALIDATION HELPERS ---
@@ -287,20 +267,26 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 2. Admins (Only existing/bootstrap admins can view all or manage admin roles)
+    // 2. Admins (Strictly locked to verified official administrator casinoplusincphilippines@gmail.com)
     match /admins/{adminId} {
-      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow get: if isValidId(adminId) && isAdmin() && isOwner(adminId);
       allow list: if isAdmin();
       allow create: if isValidId(adminId) &&
                        isAdmin() &&
+                       isOwner(adminId) &&
                        incoming().adminId == adminId &&
+                       incoming().email.lower() == 'casinoplusincphilippines@gmail.com' &&
+                       incoming().active == true &&
                        isValidAdmin(incoming());
       allow update: if isValidId(adminId) &&
                        isAdmin() &&
+                       isOwner(adminId) &&
                        isValidAdmin(incoming()) &&
                        incoming().adminId == existing().adminId &&
+                       incoming().email.lower() == 'casinoplusincphilippines@gmail.com' &&
+                       incoming().active == true &&
                        incoming().createdAt == existing().createdAt;
-      allow delete: if isValidId(adminId) && isAdmin() && adminId != request.auth.uid;
+      allow delete: if false;
     }
 
     // 3. Categories

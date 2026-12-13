@@ -223,17 +223,6 @@ class AdminViewModel(
         }
     }
 
-    fun grantAdmin(uid: String, email: String, displayName: String) {
-        if (_isBusy.value) return
-        _isBusy.value = true
-        viewModelScope.launch {
-            val result = repository.grantAdminByUid(uid, email, displayName)
-            _isBusy.value = false
-            result.onSuccess { _events.tryEmit("Administrator access granted") }
-                .onFailure { err -> _events.tryEmit(err.message ?: "Failed to add administrator") }
-        }
-    }
-
     private companion object {
         const val TAG = "AdminVM"
         const val STOP_TIMEOUT_MILLIS = 5000L

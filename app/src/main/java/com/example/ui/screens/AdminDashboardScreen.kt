@@ -266,8 +266,7 @@ fun AdminDashboardScreen(
                             admins = admins,
                             isBusy = isBusy,
                             onSaveSettings = { adminViewModel.saveAppSettings(it) },
-                            onSeedCatalog = { adminViewModel.seedStarterCatalog() },
-                            onGrantAdmin = { uid, email, name -> adminViewModel.grantAdmin(uid, email, name) }
+                            onSeedCatalog = { adminViewModel.seedStarterCatalog() }
                         )
                     }
                 }
@@ -537,8 +536,7 @@ private fun AdminSettingsTab(
     admins: List<AdminUser>,
     isBusy: Boolean,
     onSaveSettings: (AppSettings) -> Unit,
-    onSeedCatalog: () -> Unit,
-    onGrantAdmin: (String, String, String) -> Unit
+    onSeedCatalog: () -> Unit
 ) {
     var gcashNumber by remember(settings.gcashNumber) { mutableStateOf(settings.gcashNumber) }
     var gcashName by remember(settings.gcashAccountName) { mutableStateOf(settings.gcashAccountName) }
@@ -546,10 +544,6 @@ private fun AdminSettingsTab(
     var shippingFeeText by remember(settings.shippingFee) { mutableStateOf(settings.shippingFee.toString()) }
     var freeShipMinText by remember(settings.freeShippingMinimum) { mutableStateOf(settings.freeShippingMinimum.toString()) }
     var storeNotice by remember(settings.storeNotice) { mutableStateOf(settings.storeNotice.orEmpty()) }
-
-    var newAdminUid by remember { mutableStateOf("") }
-    var newAdminEmail by remember { mutableStateOf("") }
-    var newAdminName by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -667,7 +661,7 @@ private fun AdminSettingsTab(
             }
         }
 
-        // Admin Access Control
+        // Admin Access Control (Locked to single official administrator)
         Card(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = WhitePure),
@@ -675,51 +669,39 @@ private fun AdminSettingsTab(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Authorized Administrators", style = MaterialTheme.typography.titleMedium, color = Slate900)
-                admins.forEach { admin ->
+                Text("Authorized Administrator", style = MaterialTheme.typography.titleMedium, color = Slate900)
+                Text(
+                    text = "Admin access is strictly restricted by Firestore Security Rules to the verified official store account: casinoplusincphilippines@gmail.com.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Slate500
+                )
+                val officialAdmins = admins.filter {
+                    it.email.equals(com.example.data.StoreRepository.OFFICIAL_ADMIN_EMAIL, ignoreCase = true)
+                }
+                if (officialAdmins.isEmpty()) {
                     Surface(
                         color = SurfaceOffWhite,
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(10.dp)) {
-                            Text(admin.displayName, style = MaterialTheme.typography.titleSmall, color = Slate900)
-                            Text("${admin.email} • UID: ${admin.adminId}", style = MaterialTheme.typography.labelSmall, color = Slate500)
+                            Text("MINE'S MK WATCH SHOP Official Admin", style = MaterialTheme.typography.titleSmall, color = Slate900)
+                            Text(com.example.data.StoreRepository.OFFICIAL_ADMIN_EMAIL, style = MaterialTheme.typography.labelSmall, color = Slate500)
                         }
                     }
-                }
-                OutlinedTextField(
-                    value = newAdminUid,
-                    onValueChange = { newAdminUid = it },
-                    label = { Text("Firebase User UID") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = newAdminEmail,
-                    onValueChange = { newAdminEmail = it },
-                    label = { Text("Admin Email") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = newAdminName,
-                    onValueChange = { newAdminName = it },
-                    label = { Text("Display Name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedButton(
-                    onClick = {
-                        onGrantAdmin(newAdminUid, newAdminEmail, newAdminName)
-                        newAdminUid = ""
-                        newAdminEmail = ""
-                        newAdminName = ""
-                    },
-                    enabled = !isBusy && newAdminUid.isNotBlank() && newAdminEmail.isNotBlank(),
-                    border = BorderStroke(1.dp, Emerald600)
-                ) {
-                    Text("Grant Admin Access", color = Emerald700)
+                } else {
+                    officialAdmins.forEach { admin ->
+                        Surface(
+                            color = SurfaceOffWhite,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(admin.displayName, style = MaterialTheme.typography.titleSmall, color = Slate900)
+                                Text("${admin.email} • UID: ${admin.adminId}", style = MaterialTheme.typography.labelSmall, color = Slate500)
+                            }
+                        }
+                    }
                 }
             }
         }
