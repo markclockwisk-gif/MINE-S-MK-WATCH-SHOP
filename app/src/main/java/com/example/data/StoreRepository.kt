@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.util.Log
 import com.example.R
 import com.example.model.AdminUser
 import com.example.model.AppSettings
@@ -23,20 +24,25 @@ import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -176,16 +182,25 @@ class StoreRepository(
 
     suspend fun verifyAdminAccess(logDenied: Boolean = true): AdminVerificationResult {
         val user = auth.currentUser ?: return AdminVerificationResult.Denied
-        val path = "admins"
-        return try {
-            // Refresh Firebase Auth ID token from server to verify latest verified email & session
-            user.getIdToken(true).await()
+        val initialEmail = user.email?.trim().orEmpty()
+        if (!initialEmail.equals(OFFICIAL_ADMIN_EMAIL, ignoreCase = true)) {
+            if (logDenied) {
+                Log.w("StoreRepository", "Admin access denied: signed-in email does not match official administrator.")
+            }
+            return AdminVerificationResult.Denied
+        }
 
-            // Enforce trusted server-side check through Firestore Security Rules (Source.SERVER)
-            db.collection("admins")
-                .limit(1)
-                .get(Source.SERVER)
-                .await()
+        val docPath = "admins/${user.uid}"
+        return try {
+            // Only force a remote token refresh if emailVerified is not yet true;
+            // otherwise use the active session token so we do not trigger an immediate
+            // Firestore gRPC credential invalidation right before reading admins/{uid}.
+            if (!user.isEmailVerified) {
+                user.reload().await()
+                user.getIdToken(true).await()
+            } else {
+                user.getIdToken(false).await()
+            }
 
             val email = user.email?.trim().orEmpty()
             val isOfficialVerifiedAdmin = user.isEmailVerified &&
@@ -194,16 +209,21 @@ class StoreRepository(
                 return AdminVerificationResult.Denied
             }
 
-            val ownAdminDoc = db.collection("admins")
-                .document(user.uid)
-                .get(Source.SERVER)
-                .await()
+            runCatching { db.enableNetwork().await() }
+
+            val adminDocRef = db.collection("admins").document(user.uid)
+            val ownAdminDoc = fetchServerAdminDocument(
+                adminDocRef = adminDocRef,
+                refreshTokenAndRetryOnPermissionError = {
+                    user.getIdToken(true).await()
+                }
+            )
 
             if (!ownAdminDoc.exists()) {
                 try {
                     val displayName = user.displayName?.takeIf { it.isNotBlank() }
                         ?: OFFICIAL_ADMIN_EMAIL.substringBefore("@")
-                    db.collection("admins").document(user.uid).set(
+                    adminDocRef.set(
                         mapOf(
                             "adminId" to user.uid,
                             "email" to OFFICIAL_ADMIN_EMAIL,
@@ -225,17 +245,95 @@ class StoreRepository(
         } catch (e: Exception) {
             val classified = classifyAdminException(e)
             if (logDenied || classified is AdminVerificationResult.InfrastructureError) {
-                handleFirestoreError(e, OperationType.LIST, path)
+                handleFirestoreError(e, OperationType.GET, docPath)
             }
             classified
         }
     }
 
-    internal fun classifyAdminException(error: Throwable): AdminVerificationResult {
-        val root = generateSequence(error) { it.cause }.lastOrNull { it !is CancellationException } ?: error
-        val firestoreErr = generateSequence(error) { it.cause }
+    private suspend fun fetchServerAdminDocument(
+        adminDocRef: DocumentReference,
+        refreshTokenAndRetryOnPermissionError: suspend () -> Unit
+    ): DocumentSnapshot {
+        val retryDelaysMs = longArrayOf(0L, 400L, 1000L)
+        var lastTransientError: Throwable? = null
+        var refreshedPermissionOnce = false
+
+        for (waitMs in retryDelaysMs) {
+            if (waitMs > 0L) delay(waitMs)
+            try {
+                return adminDocRef.get(Source.SERVER).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val firestoreErr = unwrapFirestoreException(e)
+                when (firestoreErr?.code) {
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED,
+                    FirebaseFirestoreException.Code.UNAUTHENTICATED -> {
+                        if (!refreshedPermissionOnce) {
+                            refreshedPermissionOnce = true
+                            refreshTokenAndRetryOnPermissionError()
+                            delay(250L)
+                            try {
+                                return adminDocRef.get(Source.SERVER).await()
+                            } catch (retryErr: CancellationException) {
+                                throw retryErr
+                            } catch (retryErr: Exception) {
+                                val retryFsErr = unwrapFirestoreException(retryErr)
+                                if (retryFsErr?.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                                    retryFsErr?.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+                                    isNetworkError(retryErr)
+                                ) {
+                                    lastTransientError = retryErr
+                                    continue
+                                }
+                                throw retryErr
+                            }
+                        }
+                        throw e
+                    }
+                    FirebaseFirestoreException.Code.UNAVAILABLE,
+                    FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> {
+                        lastTransientError = e
+                    }
+                    else -> {
+                        if (isNetworkError(e)) {
+                            lastTransientError = e
+                        } else {
+                            throw e
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback: use Firestore Watch stream (which manages cold gRPC channel startup
+        // and Play Services TLS setup automatically) and accept ONLY a server-confirmed snapshot.
+        val watchSnap = withTimeoutOrNull(6000L) {
+            adminDocRef.snapshots(MetadataChanges.INCLUDE)
+                .first { !it.metadata.isFromCache }
+        }
+        if (watchSnap != null) {
+            return watchSnap
+        }
+
+        throw lastTransientError ?: FirebaseFirestoreException(
+            "Timed out waiting for Firestore server confirmation.",
+            FirebaseFirestoreException.Code.UNAVAILABLE
+        )
+    }
+
+    private fun unwrapFirestoreException(error: Throwable): FirebaseFirestoreException? =
+        generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
+
+    private fun isNetworkError(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.any { it is FirebaseNetworkException }
+
+    internal fun classifyAdminException(error: Throwable): AdminVerificationResult {
+        val root = generateSequence(error) { it.cause }.lastOrNull { it !is CancellationException } ?: error
+        val firestoreErr = unwrapFirestoreException(error)
 
         if (firestoreErr != null) {
             return when (firestoreErr.code) {
@@ -248,10 +346,14 @@ class StoreRepository(
                 )
 
                 FirebaseFirestoreException.Code.UNAVAILABLE,
-                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> AdminVerificationResult.InfrastructureError(
-                    message = "Unable to reach Firestore to verify administrator access (${firestoreErr.code.name}). Check your internet connection and retry.",
-                    code = firestoreErr.code.name
-                )
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> {
+                    val detail = firestoreErr.message?.trim()?.takeIf { it.isNotEmpty() }
+                    val detailSuffix = if (detail != null) " [$detail]" else ""
+                    AdminVerificationResult.InfrastructureError(
+                        message = "Unable to reach Firestore to verify administrator access (${firestoreErr.code.name})$detailSuffix. Check your internet connection and retry.",
+                        code = firestoreErr.code.name
+                    )
+                }
 
                 else -> AdminVerificationResult.InfrastructureError(
                     message = firestoreErr.localizedMessage
@@ -261,7 +363,7 @@ class StoreRepository(
             }
         }
 
-        if (root is FirebaseNetworkException || error is FirebaseNetworkException) {
+        if (isNetworkError(error)) {
             return AdminVerificationResult.InfrastructureError(
                 message = "Network error while verifying administrator access. Check your internet connection and retry.",
                 code = "NETWORK_ERROR"

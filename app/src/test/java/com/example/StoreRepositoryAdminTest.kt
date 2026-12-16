@@ -81,10 +81,15 @@ class StoreRepositoryAdminTest {
         assertTrue(notFoundErr.message.contains("mine-s-mk-watch-shop"))
 
         val unavailable = repo.classifyAdminException(
-            FirebaseFirestoreException("Service unavailable", FirebaseFirestoreException.Code.UNAVAILABLE)
+            RuntimeException(
+                "Wrapper",
+                FirebaseFirestoreException("Client is offline", FirebaseFirestoreException.Code.UNAVAILABLE)
+            )
         )
         assertTrue(unavailable is AdminVerificationResult.InfrastructureError)
-        assertEquals("UNAVAILABLE", (unavailable as AdminVerificationResult.InfrastructureError).code)
+        val unavailableErr = unavailable as AdminVerificationResult.InfrastructureError
+        assertEquals("UNAVAILABLE", unavailableErr.code)
+        assertTrue(unavailableErr.message.contains("Client is offline"))
 
         val deadline = repo.classifyAdminException(
             FirebaseFirestoreException("Timed out", FirebaseFirestoreException.Code.DEADLINE_EXCEEDED)
@@ -92,7 +97,7 @@ class StoreRepositoryAdminTest {
         assertTrue(deadline is AdminVerificationResult.InfrastructureError)
         assertEquals("DEADLINE_EXCEEDED", (deadline as AdminVerificationResult.InfrastructureError).code)
 
-        val network = repo.classifyAdminException(FirebaseNetworkException("Offline"))
+        val network = repo.classifyAdminException(RuntimeException("Wrap", FirebaseNetworkException("Offline")))
         assertTrue(network is AdminVerificationResult.InfrastructureError)
         assertEquals("NETWORK_ERROR", (network as AdminVerificationResult.InfrastructureError).code)
     }

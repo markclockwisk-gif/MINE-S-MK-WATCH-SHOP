@@ -302,7 +302,8 @@ test("Only verified casinoplusincphilippines@gmail.com has admin access; custom 
     email_verified: true,
   }).firestore();
 
-  // Official verified admin can list /admins, sync own /admins/{uid} doc, create products, list all orders, update settings
+  // Official verified admin can get own /admins/{uid}, list /admins, sync own /admins/{uid} doc, create products, list all orders, update settings
+  await assertSucceeds(officialAdminDb.collection("admins").doc(OFFICIAL_ADMIN_UID).get());
   await assertSucceeds(officialAdminDb.collection("admins").limit(1).get());
   await assertSucceeds(
     officialAdminDb.collection("admins").doc(OFFICIAL_ADMIN_UID).set({
@@ -357,6 +358,10 @@ test("Only verified casinoplusincphilippines@gmail.com has admin access; custom 
   await assertFails(officialAdminDb.collection("admins").doc(OFFICIAL_ADMIN_UID).delete());
 
   // Custom-claim account, pre-seeded /admins doc account, spoofed unverified email, and other Gmail are ALL denied
+  await assertFails(customClaimAdminDb.collection("admins").doc("claim_admin_uid").get());
+  await assertFails(seededOtherAdminDb.collection("admins").doc("seeded_other_uid").get());
+  await assertFails(spoofedAdminDb.collection("admins").doc("spoof_uid").get());
+  await assertFails(otherGmailDb.collection("admins").doc("other_gmail_uid").get());
   for (const unauthorizedDb of [customClaimAdminDb, seededOtherAdminDb, spoofedAdminDb, otherGmailDb]) {
     await assertFails(unauthorizedDb.collection("admins").limit(1).get());
     await assertFails(unauthorizedDb.collection("orders").get());

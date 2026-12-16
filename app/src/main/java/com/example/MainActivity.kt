@@ -349,16 +349,6 @@ private fun MKShopReadyApp() {
 
     key(user.uid) {
         val currentUid = user.uid
-        val shopViewModel: ShopViewModel = viewModel(
-            key = "shop_$currentUid",
-            factory = viewModelFactory {
-                initializer {
-                    checkNotNull(this[APPLICATION_KEY])
-                    ShopViewModel(StoreRepository(firestore), currentUid)
-                }
-            }
-        )
-
         var isCheckingAdmin by remember { mutableStateOf(false) }
         var adminVerificationResult by remember { mutableStateOf<AdminVerificationResult?>(null) }
         var adminCheckNonce by remember { mutableStateOf(0) }
@@ -420,6 +410,15 @@ private fun MKShopReadyApp() {
                 }
             }
         } else {
+            val shopViewModel: ShopViewModel = viewModel(
+                key = "shop_$currentUid",
+                factory = viewModelFactory {
+                    initializer {
+                        checkNotNull(this[APPLICATION_KEY])
+                        ShopViewModel(StoreRepository(firestore), currentUid)
+                    }
+                }
+            )
             CustomerStorefrontHost(
                 shopViewModel = shopViewModel,
                 userEmail = user.email ?: user.uid,
