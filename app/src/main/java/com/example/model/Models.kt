@@ -103,20 +103,20 @@ data class DeliveryAddress(
     }
 
     fun toFirestoreMap(): Map<String, Any> {
-        val computedFull = buildAddressString()
+        val computedFull = buildAddressString().take(500)
         val map = mutableMapOf<String, Any>(
-            "fullName" to fullName.trim(),
-            "contactNumber" to contactNumber.trim(),
-            "houseNumber" to houseNumber.trim(),
-            "streetName" to streetName.trim(),
-            "purokSitio" to purokSitio.trim(),
-            "barangay" to barangay.trim(),
-            "cityMunicipality" to cityMunicipality.trim(),
-            "province" to province.trim(),
-            "zipCode" to zipCode.trim(),
+            "fullName" to fullName.trim().take(100),
+            "contactNumber" to contactNumber.trim().take(20),
+            "houseNumber" to houseNumber.trim().take(80),
+            "streetName" to streetName.trim().take(120),
+            "purokSitio" to purokSitio.trim().take(120),
+            "barangay" to barangay.trim().take(100),
+            "cityMunicipality" to cityMunicipality.trim().take(100),
+            "province" to province.trim().take(100),
+            "zipCode" to zipCode.trim().take(4),
             "fullAddress" to computedFull
         )
-        val instructions = deliveryInstructions.trim()
+        val instructions = deliveryInstructions.trim().take(300)
         if (instructions.isNotEmpty()) {
             map["deliveryInstructions"] = instructions
         }

@@ -19,6 +19,7 @@ import com.example.model.PaymentStatus
 import com.example.model.Product
 import com.example.model.StoreCategory
 import com.example.model.UserProfile
+import com.example.util.PhilippineAddressValidator
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.Timestamp
@@ -941,28 +942,47 @@ class StoreRepository(
         return try {
             require(orderId.isNotBlank()) { "Invalid order ID" }
             require(itemsToBuy.isNotEmpty()) { "Your checkout bag is empty" }
+            val groupedItems = itemsToBuy
+                .groupBy { it.productId }
+                .map { (_, group) ->
+                    val first = group.first()
+                    first.copy(quantity = group.sumOf { it.quantity })
+                }
+            require(groupedItems.size <= 50) { "You can checkout up to 50 different items per order" }
+            require(groupedItems.all { it.productId.isNotBlank() && it.quantity > 0L }) {
+                "Invalid product or quantity in checkout items"
+            }
+
+            val normalizedAddress = address.copy(
+                contactNumber = PhilippineAddressValidator.normalizePhilippineMobile(address.contactNumber)
+            )
+            val addrValidation = PhilippineAddressValidator.validate(normalizedAddress)
+            require(addrValidation.isValid) {
+                addrValidation.firstErrorMessage ?: "Please complete all required Philippine delivery fields."
+            }
+
             if (paymentMethod == PaymentMethod.GCASH) {
                 require(!gcashReferenceNumber.isNullOrBlank()) { "GCash reference number is required" }
                 require(!gcashProofImage.isNullOrBlank()) { "GCash payment proof screenshot is required" }
             }
 
+            val safeShippingFee = shippingFee.coerceAtLeast(0.0)
             val dateStamp = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
             val suffix = UUID.randomUUID().toString().take(5).uppercase(Locale.US)
             val orderNumber = "MK-$dateStamp-$suffix"
-            val customerEmail = user.email?.takeIf { it.isNotBlank() } ?: "$uid@mkshop.local"
+            val customerEmail = user.email?.trim()?.takeIf { it.length >= 3 } ?: "$uid@mkshop.local"
 
             db.runTransaction { transaction ->
-                // 1. Check duplicate order ID
-                val existingOrderSnap = transaction.get(orderRef)
-                if (existingOrderSnap.exists()) {
-                    throw IllegalStateException("This order has already been submitted.")
-                }
-
-                // 2. Read ALL product docs BEFORE any writes (Firestore transaction rule)
-                val productSnaps = itemsToBuy.map { item ->
+                // 1. Read ALL product docs (and optional user profile) BEFORE any writes.
+                // Note: Do NOT read orders/{orderId} prior to creating it — firestore.rules allows
+                // order gets only on existing docs owned by the user, while set() on an existing
+                // orderId is already blocked by orders allow update rules to prevent duplicates.
+                val productSnaps = groupedItems.map { item ->
                     val prodRef = db.collection("products").document(item.productId)
                     item to transaction.get(prodRef)
                 }
+                val userRef = db.collection("users").document(uid)
+                val userSnap = if (saveAddressForFuture) transaction.get(userRef) else null
 
                 val verifiedLines = mutableListOf<OrderLineItem>()
                 var computedSubtotal = 0.0
@@ -975,9 +995,9 @@ class StoreRepository(
                     if (!published) {
                         throw IllegalStateException("${item.productName} is no longer published.")
                     }
-                    val currentStock = snap.getLong("stock") ?: 0L
-                    val currentSold = snap.getLong("soldCount") ?: 0L
-                    val livePrice = snap.getDouble("price") ?: item.unitPrice
+                    val currentStock = (snap.get("stock") as? Number)?.toLong() ?: 0L
+                    val currentSold = (snap.get("soldCount") as? Number)?.toLong() ?: 0L
+                    val livePrice = (snap.get("price") as? Number)?.toDouble() ?: item.unitPrice
                     val liveName = snap.getString("name") ?: item.productName
                     val liveImages = (snap.get("images") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
                     val liveImage = liveImages.firstOrNull() ?: item.productImage.orEmpty()
@@ -990,6 +1010,9 @@ class StoreRepository(
                             if (currentStock <= 0L) "$liveName is out of stock."
                             else "Insufficient stock for $liveName (only $currentStock left)."
                         )
+                    }
+                    if (livePrice <= 0.0) {
+                        throw IllegalStateException("Invalid price for $liveName.")
                     }
 
                     val lineSubtotal = livePrice * item.quantity
@@ -1018,23 +1041,30 @@ class StoreRepository(
                     )
                 }
 
-                val finalTotal = computedSubtotal + shippingFee
+                val finalTotal = computedSubtotal + safeShippingFee
+                if (computedSubtotal <= 0.0 || finalTotal <= 0.0) {
+                    throw IllegalStateException("Order total must be greater than zero.")
+                }
+
                 val initialPaymentStatus = if (paymentMethod == PaymentMethod.GCASH) {
                     PaymentStatus.PENDING_VERIFICATION.name
                 } else {
                     PaymentStatus.UNPAID.name
                 }
 
+                val sanitizedCustomerName = normalizedAddress.fullName.trim().take(100)
+                val savedAddressMap = normalizedAddress.toFirestoreMap()
+
                 val orderPayload = mutableMapOf<String, Any>(
                     "orderNumber" to orderNumber,
                     "userId" to uid,
-                    "customerName" to address.fullName.trim().take(100),
+                    "customerName" to sanitizedCustomerName,
                     "customerEmail" to customerEmail.take(150),
-                    "contactNumber" to address.contactNumber.trim().take(20),
-                    "deliveryAddress" to address.toFirestoreMap(),
+                    "contactNumber" to normalizedAddress.contactNumber.trim().take(20),
+                    "deliveryAddress" to savedAddressMap,
                     "items" to verifiedLines.map { it.toFirestoreMap() },
                     "subtotalAmount" to computedSubtotal,
-                    "shippingFee" to shippingFee,
+                    "shippingFee" to safeShippingFee,
                     "totalAmount" to finalTotal,
                     "paymentMethod" to paymentMethod.name,
                     "paymentStatus" to initialPaymentStatus,
@@ -1056,7 +1086,7 @@ class StoreRepository(
                     "orderId" to orderId,
                     "orderNumber" to orderNumber,
                     "userId" to uid,
-                    "customerName" to address.fullName.trim().take(100),
+                    "customerName" to sanitizedCustomerName,
                     "paymentMethod" to paymentMethod.name,
                     "amount" to finalTotal,
                     "status" to initialPaymentStatus,
@@ -1110,23 +1140,43 @@ class StoreRepository(
 
                 // Clear purchased items from cart
                 if (clearCartItems) {
-                    itemsToBuy.forEach { item ->
+                    groupedItems.forEach { item ->
                         transaction.delete(
                             db.collection("carts").document(uid).collection("items").document(item.productId)
                         )
                     }
                 }
 
-                // Optionally save address
-                if (saveAddressForFuture) {
-                    transaction.update(
-                        db.collection("users").document(uid),
-                        mapOf(
-                            "fullName" to address.fullName.trim().take(100),
-                            "savedAddress" to address.toFirestoreMap(),
+                // Optionally save address (create user profile doc safely if not yet created)
+                if (saveAddressForFuture && userSnap != null) {
+                    if (!userSnap.exists()) {
+                        val newUserPayload = mutableMapOf<String, Any>(
+                            "userId" to uid,
+                            "fullName" to sanitizedCustomerName,
+                            "email" to customerEmail.take(150),
+                            "role" to "customer",
+                            "savedAddress" to savedAddressMap,
+                            "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
-                    )
+                        val photoUrl = user.photoUrl?.toString()?.take(1000)
+                        if (!photoUrl.isNullOrBlank()) {
+                            newUserPayload["photoUrl"] = photoUrl
+                        }
+                        transaction.set(userRef, newUserPayload)
+                    } else if (userSnap.getString("userId") == uid &&
+                        userSnap.getString("role") == "customer" &&
+                        userSnap.get("createdAt") != null
+                    ) {
+                        transaction.update(
+                            userRef,
+                            mapOf(
+                                "fullName" to sanitizedCustomerName,
+                                "savedAddress" to savedAddressMap,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
                 }
             }.await()
 
@@ -1135,8 +1185,36 @@ class StoreRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, orderRef.path)
-            Result.failure(e)
+            Result.failure(formatOrderPlacementException(e))
         }
+    }
+
+    internal fun formatOrderPlacementException(error: Throwable): Throwable {
+        val firestoreErr = unwrapFirestoreException(error)
+        if (firestoreErr != null) {
+            val detail = firestoreErr.message?.trim()?.takeIf { it.isNotEmpty() }
+            val userMessage = when (firestoreErr.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                    "Firestore permission denied (${firestoreErr.code.name})${if (detail != null) ": $detail" else "."}"
+                FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                    "Your session expired (${firestoreErr.code.name}). Please sign in again before placing your order."
+                FirebaseFirestoreException.Code.UNAVAILABLE,
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
+                    "Unable to reach Firestore to save your order (${firestoreErr.code.name})${if (detail != null) ": $detail" else ". Check your internet connection and retry."}"
+                FirebaseFirestoreException.Code.ABORTED ->
+                    "Item stock changed while checking out (ABORTED). Please tap Place Order again."
+                else ->
+                    "Firestore error while saving order (${firestoreErr.code.name})${if (detail != null) ": $detail" else "."}"
+            }
+            return FirebaseFirestoreException(userMessage, firestoreErr.code, error)
+        }
+        if (isNetworkError(error)) {
+            return IllegalStateException(
+                "Network error while saving your order. Check your internet connection and try again.",
+                error
+            )
+        }
+        return error
     }
 
     // --- CUSTOMER ORDERS & NOTIFICATIONS ---

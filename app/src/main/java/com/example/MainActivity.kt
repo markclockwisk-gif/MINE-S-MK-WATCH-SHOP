@@ -110,6 +110,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -452,6 +453,8 @@ private fun CustomerStorefrontHost(
     val appSettings by shopViewModel.appSettings.collectAsStateWithLifecycle()
     val isAdmin by shopViewModel.isAdmin.collectAsStateWithLifecycle()
     val isPlacingOrder by shopViewModel.isPlacingOrder.collectAsStateWithLifecycle()
+    val checkoutError by shopViewModel.checkoutError.collectAsStateWithLifecycle()
+    val buyNowItems by shopViewModel.buyNowItems.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(CustomerTab.HOME) }
     var selectedProductId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -464,7 +467,12 @@ private fun CustomerStorefrontHost(
     LaunchedEffect(Unit) {
         shopViewModel.events.collect { event ->
             when (event) {
-                is ShopEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is ShopEvent.ShowMessage -> {
+                    launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        snackbarHostState.showSnackbar(event.message)
+                    }
+                }
                 is ShopEvent.OrderPlacedSuccess -> {
                     showCheckoutScreen = false
                     selectedProductId = null
@@ -488,13 +496,22 @@ private fun CustomerStorefrontHost(
     val unreadNotifs = notifications.count { !it.read }
 
     if (showCheckoutScreen) {
-        BackHandler(enabled = !isPlacingOrder) { showCheckoutScreen = false }
+        BackHandler(enabled = !isPlacingOrder) {
+            shopViewModel.clearCheckoutError()
+            showCheckoutScreen = false
+        }
         CheckoutScreen(
-            items = shopViewModel.getCheckoutItems(),
+            items = buyNowItems?.takeIf { it.isNotEmpty() } ?: cartItems,
             userProfile = userProfile,
             appSettings = appSettings,
             isPlacingOrder = isPlacingOrder,
-            onBack = { showCheckoutScreen = false },
+            checkoutError = checkoutError,
+            onClearCheckoutError = shopViewModel::clearCheckoutError,
+            snackbarHostState = snackbarHostState,
+            onBack = {
+                shopViewModel.clearCheckoutError()
+                showCheckoutScreen = false
+            },
             onPlaceOrder = { address, method, ref, proof, saveAddr ->
                 shopViewModel.placeOrder(address, method, ref, proof, saveAddr)
             }
@@ -653,10 +670,11 @@ private fun CustomerStorefrontHost(
         AlertDialog(
             onDismissRequest = { placedOrderNumber = null },
             containerColor = WhitePure,
-            title = { Text("Order Placed Successfully!", color = Slate900) },
+            modifier = Modifier.testTag("order_success_dialog"),
+            title = { Text("Order Successful", color = Slate900) },
             text = {
                 Text(
-                    text = "Your order ${placedOrderNumber} has been submitted and inventory has been reserved. Track live updates in My Orders.",
+                    text = "Your order ${placedOrderNumber} has been saved and inventory has been reserved. Track live updates in My Orders.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },

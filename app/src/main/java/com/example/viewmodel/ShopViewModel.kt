@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface ShopEvent {
     data class ShowMessage(val message: String) : ShopEvent
@@ -57,10 +58,14 @@ class ShopViewModel(
     private val _isPlacingOrder = MutableStateFlow(false)
     val isPlacingOrder: StateFlow<Boolean> = _isPlacingOrder.asStateFlow()
 
+    private val _checkoutError = MutableStateFlow<String?>(null)
+    val checkoutError: StateFlow<String?> = _checkoutError.asStateFlow()
+
     // Buy-Now direct checkout override (null = checkout full cart)
     private val _buyNowItems = MutableStateFlow<List<CartItem>?>(null)
     val buyNowItems: StateFlow<List<CartItem>?> = _buyNowItems.asStateFlow()
 
+    private val isOrderSubmitting = AtomicBoolean(false)
     private var activeCheckoutOrderId: String = UUID.randomUUID().toString()
     private val seenNotificationIds = mutableSetOf<String>()
     private var initialNotifLoaded = false
@@ -272,6 +277,7 @@ class ShopViewModel(
             }
         }
         _buyNowItems.value = null
+        _checkoutError.value = null
         activeCheckoutOrderId = UUID.randomUUID().toString()
         return true
     }
@@ -297,6 +303,7 @@ class ShopViewModel(
                 maxStock = product.stock
             )
         )
+        _checkoutError.value = null
         activeCheckoutOrderId = UUID.randomUUID().toString()
         return true
     }
@@ -305,6 +312,10 @@ class ShopViewModel(
         val direct = _buyNowItems.value
         if (!direct.isNullOrEmpty()) return direct
         return (cartState.value as? UiState.Success)?.data ?: emptyList()
+    }
+
+    fun clearCheckoutError() {
+        _checkoutError.value = null
     }
 
     fun saveDeliveryAddress(address: DeliveryAddress) {
@@ -322,37 +333,49 @@ class ShopViewModel(
         gcashProofImage: String?,
         saveAddressForFuture: Boolean
     ) {
-        if (_isPlacingOrder.value) return
+        if (!isOrderSubmitting.compareAndSet(false, true)) return
         val items = getCheckoutItems()
         if (items.isEmpty()) {
-            _events.tryEmit(ShopEvent.ShowMessage("No items selected for checkout"))
+            isOrderSubmitting.set(false)
+            val emptyMessage = "No items selected for checkout"
+            _checkoutError.value = emptyMessage
+            _events.tryEmit(ShopEvent.ShowMessage(emptyMessage))
             return
         }
         val settings = appSettings.value
         val subtotal = items.sumOf { it.lineSubtotal }
         val shipping = if (subtotal >= settings.freeShippingMinimum) 0.0 else settings.shippingFee
         val isFromCart = _buyNowItems.value == null
+        val orderIdForAttempt = activeCheckoutOrderId
 
+        _checkoutError.value = null
         _isPlacingOrder.value = true
         viewModelScope.launch {
-            val result = repository.placeOrderTransaction(
-                orderId = activeCheckoutOrderId,
-                itemsToBuy = items,
-                address = address,
-                paymentMethod = paymentMethod,
-                gcashReferenceNumber = gcashReferenceNumber,
-                gcashProofImage = gcashProofImage,
-                shippingFee = shipping,
-                saveAddressForFuture = saveAddressForFuture,
-                clearCartItems = isFromCart
-            )
-            _isPlacingOrder.value = false
-            result.onSuccess { orderNumber ->
-                _buyNowItems.value = null
-                activeCheckoutOrderId = UUID.randomUUID().toString()
-                _events.tryEmit(ShopEvent.OrderPlacedSuccess(orderNumber))
-            }.onFailure { err ->
-                _events.tryEmit(ShopEvent.ShowMessage(err.message ?: "Failed to place order"))
+            try {
+                val result = repository.placeOrderTransaction(
+                    orderId = orderIdForAttempt,
+                    itemsToBuy = items,
+                    address = address,
+                    paymentMethod = paymentMethod,
+                    gcashReferenceNumber = gcashReferenceNumber,
+                    gcashProofImage = gcashProofImage,
+                    shippingFee = shipping,
+                    saveAddressForFuture = saveAddressForFuture,
+                    clearCartItems = isFromCart
+                )
+                result.onSuccess { orderNumber ->
+                    _buyNowItems.value = null
+                    activeCheckoutOrderId = UUID.randomUUID().toString()
+                    _checkoutError.value = null
+                    _events.tryEmit(ShopEvent.OrderPlacedSuccess(orderNumber))
+                }.onFailure { err ->
+                    val message = unwrapFirestoreMessage(err, "Failed to place order")
+                    _checkoutError.value = message
+                    _events.tryEmit(ShopEvent.ShowMessage(message))
+                }
+            } finally {
+                _isPlacingOrder.value = false
+                isOrderSubmitting.set(false)
             }
         }
     }

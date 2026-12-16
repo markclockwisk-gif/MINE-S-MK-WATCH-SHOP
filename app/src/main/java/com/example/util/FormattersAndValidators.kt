@@ -51,7 +51,7 @@ data class AddressValidationResult(
     val provinceError: String? = null,
     val zipCodeError: String? = null
 ) {
-    val isValid: Boolean
+    val firstErrorMessage: String?
         get() = listOf(
             fullNameError,
             contactNumberError,
@@ -62,7 +62,10 @@ data class AddressValidationResult(
             cityError,
             provinceError,
             zipCodeError
-        ).all { it == null }
+        ).firstOrNull { it != null }
+
+    val isValid: Boolean
+        get() = firstErrorMessage == null
 }
 
 object PhilippineAddressValidator {
@@ -107,12 +110,36 @@ object PhilippineAddressValidator {
                 !phMobileRegex.matches(phone) -> "Use valid PH mobile (e.g. 09171234567 or +639171234567)"
                 else -> null
             },
-            houseNumberError = if (house.isEmpty()) "House number or building is required" else null,
-            streetNameError = if (street.isEmpty()) "Street name is required" else null,
-            purokSitioError = if (purok.isEmpty()) "Purok / Sitio / Subdivision is required" else null,
-            barangayError = if (brgy.isEmpty()) "Barangay is required" else null,
-            cityError = if (city.isEmpty()) "City / Municipality is required" else null,
-            provinceError = if (province.isEmpty()) "Province is required" else null,
+            houseNumberError = when {
+                house.isEmpty() -> "House number or building is required"
+                house.length > 80 -> "House number must be 80 characters or less"
+                else -> null
+            },
+            streetNameError = when {
+                street.isEmpty() -> "Street name is required"
+                street.length > 120 -> "Street name must be 120 characters or less"
+                else -> null
+            },
+            purokSitioError = when {
+                purok.isEmpty() -> "Purok / Sitio / Subdivision is required"
+                purok.length > 120 -> "Purok / Sitio must be 120 characters or less"
+                else -> null
+            },
+            barangayError = when {
+                brgy.isEmpty() -> "Barangay is required"
+                brgy.length > 100 -> "Barangay must be 100 characters or less"
+                else -> null
+            },
+            cityError = when {
+                city.isEmpty() -> "City / Municipality is required"
+                city.length > 100 -> "City / Municipality must be 100 characters or less"
+                else -> null
+            },
+            provinceError = when {
+                province.isEmpty() -> "Province is required"
+                province.length > 100 -> "Province must be 100 characters or less"
+                else -> null
+            },
             zipCodeError = when {
                 zip.isEmpty() -> "ZIP code is required"
                 !zipRegex.matches(zip) -> "Enter a valid 4-digit Philippine ZIP code"

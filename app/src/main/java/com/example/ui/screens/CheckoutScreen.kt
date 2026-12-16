@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.UploadFile
@@ -47,6 +48,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -81,6 +84,7 @@ import com.example.ui.theme.Emerald600
 import com.example.ui.theme.Emerald700
 import com.example.ui.theme.GCashBlue
 import com.example.ui.theme.GCashBlueLight
+import com.example.ui.theme.Red100
 import com.example.ui.theme.Red600
 import com.example.ui.theme.Slate500
 import com.example.ui.theme.Slate700
@@ -101,6 +105,9 @@ fun CheckoutScreen(
     userProfile: UserProfile?,
     appSettings: AppSettings,
     isPlacingOrder: Boolean,
+    checkoutError: String? = null,
+    onClearCheckoutError: () -> Unit = {},
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onBack: () -> Unit,
     onPlaceOrder: (
         address: DeliveryAddress,
@@ -135,6 +142,7 @@ fun CheckoutScreen(
     var gcashReference by remember { mutableStateOf("") }
     var gcashProofDataUri by remember { mutableStateOf<String?>(null) }
     var paymentError by remember { mutableStateOf<String?>(null) }
+    var localSubmitError by remember { mutableStateOf<String?>(null) }
     var isEncodingProof by remember { mutableStateOf(false) }
 
     val proofPicker = rememberLauncherForActivityResult(
@@ -176,6 +184,7 @@ fun CheckoutScreen(
 
     Scaffold(
         containerColor = SurfaceOffWhite,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             Surface(color = WhitePure, shadowElevation = 1.dp) {
                 Row(
@@ -210,6 +219,37 @@ fun CheckoutScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val activeError = checkoutError ?: localSubmitError
+                    if (!activeError.isNullOrBlank()) {
+                        Surface(
+                            color = Red100,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, Red600.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("checkout_error_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ErrorOutline,
+                                    contentDescription = "Order error",
+                                    tint = Red600,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = activeError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Red600,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -224,25 +264,39 @@ fun CheckoutScreen(
                     }
                     Button(
                         onClick = {
+                            if (isPlacingOrder || isEncodingProof) return@Button
+                            onClearCheckoutError()
+                            if (items.isEmpty()) {
+                                localSubmitError = "No items selected for checkout."
+                                return@Button
+                            }
                             val currentAddr = buildCurrentAddress()
                             val addrValidation = PhilippineAddressValidator.validate(currentAddr)
                             validationResult = addrValidation
                             if (!addrValidation.isValid) {
                                 isEditingAddress = true
-                                Toast.makeText(context, "Please complete all required Philippine delivery fields.", Toast.LENGTH_SHORT).show()
+                                val addrErr = addrValidation.firstErrorMessage
+                                    ?: "Please complete all required Philippine delivery fields."
+                                localSubmitError = addrErr
+                                Toast.makeText(context, addrErr, Toast.LENGTH_SHORT).show()
                                 return@Button
                             }
                             if (selectedPayment == PaymentMethod.GCASH) {
                                 val refTrim = gcashReference.trim()
                                 if (refTrim.length < 6) {
-                                    paymentError = "Please enter your GCash Reference Number"
+                                    val msg = "Please enter your GCash Reference Number"
+                                    paymentError = msg
+                                    localSubmitError = msg
                                     return@Button
                                 }
                                 if (gcashProofDataUri.isNullOrBlank()) {
-                                    paymentError = "Please upload your GCash payment proof screenshot"
+                                    val msg = "Please upload your GCash payment proof screenshot"
+                                    paymentError = msg
+                                    localSubmitError = msg
                                     return@Button
                                 }
                             }
+                            localSubmitError = null
                             paymentError = null
                             onPlaceOrder(
                                 currentAddr,
@@ -252,7 +306,7 @@ fun CheckoutScreen(
                                 saveAddressForFuture
                             )
                         },
-                        enabled = !isPlacingOrder && items.isNotEmpty(),
+                        enabled = !isPlacingOrder && !isEncodingProof && items.isNotEmpty(),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Emerald600),
                         modifier = Modifier
@@ -482,6 +536,8 @@ fun CheckoutScreen(
                             .clickable {
                                 selectedPayment = PaymentMethod.COD
                                 paymentError = null
+                                localSubmitError = null
+                                onClearCheckoutError()
                             }
                             .testTag("payment_option_cod")
                     ) {
@@ -494,6 +550,8 @@ fun CheckoutScreen(
                                 onClick = {
                                     selectedPayment = PaymentMethod.COD
                                     paymentError = null
+                                    localSubmitError = null
+                                    onClearCheckoutError()
                                 },
                                 colors = RadioButtonDefaults.colors(selectedColor = Emerald600)
                             )
@@ -522,6 +580,8 @@ fun CheckoutScreen(
                             .clickable {
                                 selectedPayment = PaymentMethod.GCASH
                                 paymentError = null
+                                localSubmitError = null
+                                onClearCheckoutError()
                             }
                             .testTag("payment_option_gcash")
                     ) {
@@ -532,6 +592,8 @@ fun CheckoutScreen(
                                     onClick = {
                                         selectedPayment = PaymentMethod.GCASH
                                         paymentError = null
+                                        localSubmitError = null
+                                        onClearCheckoutError()
                                     },
                                     colors = RadioButtonDefaults.colors(selectedColor = GCashBlue)
                                 )
